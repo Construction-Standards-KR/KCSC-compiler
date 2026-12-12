@@ -2,7 +2,6 @@
 
 import argparse
 from collections import Counter
-from hashlib import sha256
 from html.parser import HTMLParser
 import json
 from pathlib import Path
@@ -10,9 +9,14 @@ import re
 
 from bs4 import BeautifulSoup, Comment, NavigableString
 
-from archive_core import atomic_write, build_revision, json_text, plan_derived_outputs, plan_document, stage_revision_media, verified_archive
+from archive_core import (
+    archive_derived_text, atomic_write, build_revision, json_text, plan_derived_outputs, plan_document,
+    revision_sources, sha, stage_revision_media, verified_archive,
+)
 from content_markup import extract_item_marker, normalize_extracted_text
-from source_model import Revision
+from derived import build_keywords
+from normalize import extract_ruleunits, parse_blocks, prepare
+from source_model import KEYWORD_EXTRACTOR, Revision
 
 
 SECTION_LABEL = re.compile(r"(?:\d+(?:\.\d+)*\.?|[A-Z]\.(?:\d+(?:\.\d+)*\.?)?)")
@@ -142,7 +146,7 @@ def compile_one(snapshot, output, work):
         raise ValueError("Emitted Markdown and API body disagree on image or table count")
     entry.update(
         acquisition="KCSC OpenAPI CodeViewer",
-        api_body_sha256=sha256(json_text(snapshot["api"]).encode("utf-8")).hexdigest(),
+        api_body_sha256=sha(json_text(snapshot["api"])),
         api_updated_at=snapshot["listing"].get("api_updated_at"),
         media_occurrences=image_count, table_count=table_count,
     )
@@ -151,16 +155,17 @@ def compile_one(snapshot, output, work):
     return changes, (rev, folder, location), entry
 
 
-def compile_batch(spool, output, work):
+def load_batch(spool, output, work, *, refresh_keywords=False):
     if spool.is_relative_to(output) or output.is_relative_to(spool) or work.is_relative_to(output):
         raise ValueError("Raw API snapshots and compiler work must be outside published data")
     manifest = read(spool / "batch.json")
-    if manifest["schema"] != 1:
-        raise ValueError("Unknown API batch schema")
-    index_path = output / "_inventory" / "api_tracking.json"
-    tracking = read(index_path) if index_path.exists() else {"schema": 1, "books": {}}
-    changes, pending, compiled, failures = {}, [], [], []
-    tracking["books"].update(manifest["failures"])
+    if manifest["schema"] != 1 or manifest.get("refresh_keywords", False) != refresh_keywords:
+        raise ValueError("Unexpected API batch schema or publication mode")
+    return manifest
+
+
+def batch_snapshots(manifest, spool):
+    seen_books = set()
     for filename in manifest["snapshots"]:
         if not SNAPSHOT_FILE.fullmatch(filename):
             raise ValueError("Unsafe snapshot filename")
@@ -169,6 +174,30 @@ def compile_batch(spool, output, work):
         compact = rev.code.replace(" ", "")
         if filename != f"{compact}-{rev.key}.json" or snapshot["schema"] != 1:
             raise ValueError("Snapshot manifest identity mismatch")
+        if compact in seen_books:
+            raise ValueError("API batch contains more than one current edition of a book")
+        seen_books.add(compact)
+        yield snapshot, rev, compact
+
+
+def publish_files(changes):
+    changed = 0
+    for path, content in sorted(changes.items(), key=lambda item: item[0].name == "index.json"):
+        old = path.read_bytes() if path.exists() else None
+        new = content if isinstance(content, bytes) else content.encode("utf-8")
+        if old != new and (isinstance(content, bytes) or old is None or path.read_text(encoding="utf-8") != content):
+            atomic_write(path, content)
+            changed += 1
+    return changed
+
+
+def compile_batch(spool, output, work):
+    manifest = load_batch(spool, output, work)
+    index_path = output / "_inventory" / "api_tracking.json"
+    tracking = read(index_path) if index_path.exists() else {"schema": 1, "books": {}}
+    changes, pending, compiled, failures = {}, [], [], []
+    tracking["books"].update(manifest["failures"])
+    for snapshot, rev, compact in batch_snapshots(manifest, spool):
         known = set()
         idx = output / compact[:3] / compact / "index.json"
         if idx.exists():
@@ -194,17 +223,62 @@ def compile_batch(spool, output, work):
     stats = plan_derived_outputs(changes, pending, output)
     changes[output / "_inventory" / "books.json"] = json_text(read(spool / "books.json"))
     changes[index_path] = json_text(tracking)
-    changed = 0
-    for path, content in sorted(changes.items(), key=lambda item: item[0].name == "index.json"):
-        old = path.read_bytes() if path.exists() else None
-        new = content if isinstance(content, bytes) else content.encode("utf-8")
-        if old != new and (isinstance(content, bytes) or old is None or path.read_text(encoding="utf-8") != content):
-            atomic_write(path, content)
-            changed += 1
-    report = {"compiled": compiled, "failures": failures, "derived": stats, "changed_files": changed,
+    report = {"compiled": compiled, "failures": failures, "derived": stats, "changed_files": publish_files(changes),
               "tracking": dict(Counter(entry["status"] for entry in tracking["books"].values()))}
     atomic_write(work / "last_run.json", json_text(report))
     return report
+
+
+def refresh_one(snapshot, rev, folder, location):
+    entries = verified_archive(folder, [rev], allow_missing_metadata=True)
+    entry = next((row for row in entries if row["key"] == rev.key), None)
+    if entry is None or not entry.get("api_body_sha256"):
+        raise ValueError("No verified archived edition matches the snapshot")
+    if entry.get("keywords_extractor") == KEYWORD_EXTRACTOR:
+        return {}
+    if sha(json_text(snapshot["api"])) != entry["api_body_sha256"]:
+        raise ValueError("API payload changed since publication; kept the previous keyword file")
+    blocks, _, _, _ = api_blocks(snapshot, rev)
+    if sha(json_text({"source": rev.metadata(), "blocks": blocks})) != entry["source_sha256"]:
+        raise ValueError("Parsed source differs from the published edition")
+    location.mkdir(parents=True, exist_ok=True)
+    audit = []
+    extract_ruleunits(rev, prepare(parse_blocks(blocks), {}, audit), location, audit, [])
+    sources = revision_sources(location)
+    revisions = folder / "revisions"
+    original = json.loads(archive_derived_text(revisions, entry, "catalogue"))
+    expected = [(row["code"], row["body_state"]) for row in original["targets"] if row["kind"] == "section"]
+    if expected != [(source.code, source.body_state) for source in sources]:
+        raise ValueError("Section identities differ from the published catalogue")
+    data = json_text(build_keywords(rev, sources))
+    index_path = folder / "index.json"
+    index = read(index_path)
+    update = next(row for row in index["revisions"] if row["key"] == rev.key)
+    update["derived_sha256"]["keywords"] = sha(data)
+    update["keywords_extractor"] = KEYWORD_EXTRACTOR
+    return {revisions / f"{rev.key}.keywords.json": data, index_path: json_text(index)}
+
+
+def refresh_batch(spool, output, work):
+    manifest = load_batch(spool, output, work, refresh_keywords=True)
+    state = output / "_inventory" / "keyword_refresh.json"
+    audit = read(state) if state.exists() else {"schema": 1, "books": {}}
+    refreshed, failures, changes = [], {}, {}
+    for code, failure in manifest["failures"].items():
+        failures[code] = {"status": failure["status"], "source_id": failure["listing"]["source_id"],
+                          "reason": failure["reason"]}
+    for snapshot, rev, compact in batch_snapshots(manifest, spool):
+        try:
+            updates = refresh_one(snapshot, rev, output / compact[:3] / compact, work / compact / rev.key)
+            if updates:
+                changes.update(updates)
+                refreshed.append(compact)
+            audit["books"][compact] = {"status": "refreshed", "source_id": rev.source_id}
+        except (ValueError, KeyError, TypeError) as exc:
+            failures[compact] = {"status": "review", "source_id": rev.source_id, "reason": str(exc)}
+    audit["books"].update(failures)
+    changes[state] = json_text(audit)
+    return {"refreshed": refreshed, "failures": failures, "changed_files": publish_files(changes)}
 
 
 def main():
@@ -212,8 +286,10 @@ def main():
     parser.add_argument("--spool", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--refresh-keywords", action="store_true")
     args = parser.parse_args()
-    report = compile_batch(args.spool.resolve(), args.output.resolve(), args.work.resolve())
+    runner = refresh_batch if args.refresh_keywords else compile_batch
+    report = runner(args.spool.resolve(), args.output.resolve(), args.work.resolve())
     print(json_text(report), end="")
 
 

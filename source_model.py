@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 
 ORIGIN = "https://www.kcsc.re.kr"
+KEYWORD_EXTRACTOR = "bareun-baropy-nouns-v1"
 VIEWER = "/standardCode/viewer/"
 CODE = re.compile(r"(KCS|KDS)\s*(\d{2})\s*(\d{2})\s*(\d{2})", re.ASCII)
 

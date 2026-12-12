@@ -4,12 +4,13 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 import re
 
+from bareun_keywords import engine_metadata, extract_keyword_lists
 from citation_parser import (
     IMAGE_TOKEN, KEY, OBJECT, OBJECT_CAPTION, citations, object_number, visible_text,
 )
 from ruleunit_lib.code_utils import notebook_code, split_ruleunit_code
-from ruleunit_lib.nlp_utils import fallback_extract_terms
 from ruleunit_lib.reference import build_reference_output_dataframe
+from source_model import KEYWORD_EXTRACTOR
 
 
 EQ_DEFINITION = re.compile(rf"{IMAGE_TOKEN}\s*\(({OBJECT})\)")
@@ -123,15 +124,21 @@ def make_catalogue(revision, sources):
 
 
 def build_keywords(revision, sources):
-    rows = []
+    sources = list(sources)
+    texts = []
     for source in sources:
         title = re.sub(r"^(?:[A-Z]\.)?\d+(?:\.\d+)*\.?\s+", "", _without_media(source.title))
         content = "" if source.body_state != "body" else _without_media(source.content)
-        # The same pinned tokenizer runs locally and on Actions; no title service is required.
-        terms = list(dict.fromkeys(fallback_extract_terms(title) + fallback_extract_terms(content)))
-        rows.append({"code": source.code, "body_state": source.body_state, "keywords": terms})
+        texts.extend((title, content))
+    terms = extract_keyword_lists(texts)
+    rows = []
+    for i, source in enumerate(sources):
+        unique = {}
+        for term in terms[i * 2] + terms[i * 2 + 1]:
+            unique.setdefault(term.casefold(), term)
+        rows.append({"code": source.code, "body_state": source.body_state, "keywords": list(unique.values())})
     return {"schema": 1, "revision": revision_identity(revision),
-            "extractor": "ruleunit_lib.fallback_extract_terms", "sections": rows}
+            "extractor": KEYWORD_EXTRACTOR, "analyzer": engine_metadata(), "sections": rows}
 
 
 class TargetCatalogue:

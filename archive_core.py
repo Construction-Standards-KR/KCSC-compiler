@@ -170,14 +170,18 @@ def published_catalogues(output):
         yield read_catalogue()
 
 
+def revision_sources(location):
+    return build_sources(pd.read_parquet(location / "ruleunits.parquet"),
+                         pd.read_parquet(location / "optional_sections.parquet"),
+                         json.loads((location / "section_order.json").read_text(encoding="utf-8")))
+
+
 def plan_derived_outputs(changes, pending, output):
     if not pending:
         return {"sections": 0, "references": 0, "unresolved": 0}
     nodes = {}
     for revision, directory, location in pending:
-        sources = build_sources(pd.read_parquet(location / "ruleunits.parquet"),
-                                pd.read_parquet(location / "optional_sections.parquet"),
-                                json.loads((location / "section_order.json").read_text(encoding="utf-8")))
+        sources = revision_sources(location)
         book = revision.code.replace(" ", "")
         nodes[(book, revision.key)] = (revision, directory, location, sources, make_catalogue(revision, sources))
     resolver = TargetCatalogue((entry[-1] for entry in nodes.values()), archived=catalogue_records(output))
@@ -198,6 +202,7 @@ def plan_derived_outputs(changes, pending, output):
             indexes[index_path] = json.loads(changes[index_path])
         entry = next(row for row in indexes[index_path]["revisions"] if row["key"] == revision.key)
         entry["derived_sha256"] = sums
+        entry["keywords_extractor"] = keywords["extractor"]
         summary["sections"] += len(keywords["sections"])
         summary["references"] += len(links["edges"])
         summary["unresolved"] += len(links["unresolved"])
