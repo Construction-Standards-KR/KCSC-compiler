@@ -2,12 +2,14 @@
 
 import argparse
 from collections import Counter
+from copy import copy
 from html.parser import HTMLParser
+from itertools import groupby
 import json
 from pathlib import Path
 import re
 
-from bs4 import BeautifulSoup, Comment, NavigableString
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from archive_core import (
     archive_derived_text, atomic_write, build_revision, json_text, plan_derived_outputs, plan_document,
@@ -16,12 +18,29 @@ from archive_core import (
 from content_markup import extract_item_marker, normalize_extracted_text
 from derived import build_keywords
 from normalize import extract_ruleunits, parse_blocks, prepare
+from ruleunit_lib.code_utils import starts_with_section_reference
 from source_model import KEYWORD_EXTRACTOR, Revision
 
 
 SECTION_LABEL = re.compile(r"(?:\d+(?:\.\d+)*\.?|[A-Z]\.(?:\d+(?:\.\d+)*\.?)?)")
 APPENDIX_LABEL = re.compile(r"^\(?\ubd80\ub85d(?:\s*[A-Z0-9]+)?(?:[.)\s]|$)")
-PRINTED_LABEL = re.compile(r"^(?:[A-Z]\.(?:\d+(?:\.\d+)*)?|\d+(?:\.\d+)*)(?![.\d])")
+PRINTED_LABEL = re.compile(
+    r"^\s*(?P<number>[A-Z]\.(?:\d+(?:\.\d+)*)?|\d+(?:\.\d+)*)(?:\.)?(?![.\d])"
+)
+TITLE_HTML = re.compile(r"</?(?:p|span|b|font|strong|em|sub|sup|img|br)\b", re.I)
+TITLE_PLACEHOLDER = re.compile(r"<\s*(?:\uadf8\ub9bc|\uc2dd|\ud45c)\s*>")
+DISPLAY_WRAPPER = re.compile(r"^<={1,5}\s*(.*?)\s*=+>$")
+FORM_TITLE = re.compile(
+    r"^[\[(]?\s*(?:\ubcc4\uc9c0|\ubcc4\ud45c)\s*(?:\uc81c\s*)?"
+    r"\d+(?:[-\u2010-\u2015][\d\u2460-\u2473\u2776-\u2793]+)*"
+    r"(?:\s*\ud638)?(?:\s*\uc11c\uc2dd)?"
+    r"(?:\s*:\s*[AB]\d+\s*[\ud6a1\uc885])?\s*[\])]?$"
+)
+BODY_LABEL = "\ubcf8\ubb38"
+SHORT_SECTION_TITLES = {"\ucc38\uc870", "\ucc38\uace0", "\uc758\uc758"}
+TABLE_START = re.compile(r"<table\b", re.I)
+TABLE_GRID = re.compile(r"<(tr|td|th)(?=[\s>])", re.I)
+SHORT_BODY = re.compile(r"[A-Za-z\uac00-\ud7a3]{1,8}")
 SNAPSHOT_FILE = re.compile(r"K(?:DS|CS)\d{6}-\d{4}-\d{2}-\d{2}-\d+\.json")
 
 
@@ -33,10 +52,13 @@ class MediaCount(HTMLParser):
     def __init__(self):
         super().__init__()
         self.tags = Counter()
+        self.grid = Counter()
 
     def handle_starttag(self, tag, attrs):
         if tag in {"img", "table"}:
             self.tags[tag] += 1
+        if tag in {"tr", "td", "th"}:
+            self.grid[tag] += 1
 
 
 def block_parts(html):
@@ -50,10 +72,53 @@ def block_parts(html):
     root_text = [text for text in body.find_all(string=True)
                  if not isinstance(text, Comment) and normalize_extracted_text(text)
                  and not text.find_parent(("p", "table", "style", "script"))]
-    for fragment in root_text:
-        # Text outside a block is not safe to discard or move to a guessed position.
-        if str(fragment).strip():
-            raise ValueError("API body contains text outside supported paragraph/table blocks")
+    if not root_text:
+        return elements
+    return wrap_free_text(document)
+
+
+def wrap_free_text(document):
+    """Keep out-of-paragraph text in HTML5 DOM order without moving table cells."""
+    elements, buffered = [], []
+    containers = {"body", "div", "section", "article", "header", "footer"}
+    inline_tags = {"a", "b", "br", "em", "font", "i", "s", "small", "span", "strong", "sub", "sup", "u"}
+
+    def flush():
+        if any(normalize_extracted_text(node if isinstance(node, NavigableString) else node.get_text())
+               for node in buffered):
+            paragraph = document.new_tag("p")
+            for node in buffered:
+                paragraph.append(copy(node))
+            elements.append(paragraph)
+        buffered.clear()
+
+    def walk(node):
+        if isinstance(node, Comment):
+            return
+        if isinstance(node, NavigableString):
+            buffered.append(node)
+        elif node.name in {"script", "style"}:
+            return
+        elif node.name in {"p", "table", "img"}:
+            flush()
+            elements.append(node)
+        elif node.name in containers:
+            flush()
+            for child in node.children:
+                walk(child)
+            flush()
+        elif node.name in inline_tags and not node.find(("p", "table", "img")):
+            buffered.append(node)
+        elif not node.get_text(strip=True) and not node.find(("img", "table")):
+            return
+        else:
+            raise ValueError(f"Cannot safely wrap text inside HTML element: {node.name}")
+
+    walk(document.body)
+    before = document.body.get_text()
+    after = "".join(node.get_text() for node in elements)
+    if not same_heading(before, after):
+        raise ValueError("Wrapping API text changed the visible text")
     return elements
 
 
@@ -61,67 +126,293 @@ def same_heading(left, right):
     return re.sub(r"\s+", "", left) == re.sub(r"\s+", "", right)
 
 
+def heading_parts(text):
+    match = PRINTED_LABEL.match(text)
+    return (match["number"].rstrip("."), text[match.end():].strip()) if match else ("", text.strip())
+
+
+def plain_title(value):
+    value = TITLE_PLACEHOLDER.sub("", normalize_extracted_text(value))
+    if TITLE_HTML.search(value):
+        value = BeautifulSoup(value, "html.parser").get_text(" ")
+    return normalize_extracted_text(value)
+
+
+def normalized_heading(label, title, text, *, leading_formula=False):
+    """Only accept heading words attested by both the API and the printed paragraph."""
+    if not SECTION_LABEL.fullmatch(label):
+        return None
+    text = normalize_extracted_text(text)
+    wrapped = DISPLAY_WRAPPER.fullmatch(text)
+    printed = wrapped[1] if wrapped else text
+    number, words = heading_parts(printed)
+    title_number, title_words = heading_parts(plain_title(title))
+    if wrapped:
+        words = words.lstrip("= ")
+    if (not words or (starts_with_section_reference(printed) and not leading_formula)
+            or number != label.rstrip(".") or (title_number and title_number != number)
+            or not same_heading(words, title_words)):
+        return None
+    if wrapped:
+        token = PRINTED_LABEL.match(printed)
+        return f"{printed[:token.end()].strip()} {words}", "matching section inside display wrapper"
+    return printed, "matching printed section number and visible title"
+
+
+def begins_with_numbered_image(node, label):
+    prefix = []
+    for item in node.descendants:
+        if isinstance(item, Tag) and item.name == "img":
+            number, words = heading_parts(normalize_extracted_text("".join(prefix)))
+            return number == label.rstrip(".") and not words and item.get("src", "").startswith("data:image/")
+        if isinstance(item, NavigableString) and not isinstance(item, Comment):
+            prefix.append(str(item))
+    return False
+
+
+def sibling_follows(previous, current):
+    if not previous:
+        return False
+    first, second = previous.split("."), current.split(".")
+    return (first[:-1] == second[:-1] and len(first) == len(second)
+            and first[-1].isdigit() and second[-1].isdigit() and int(second[-1]) == int(first[-1]) + 1)
+
+
+def corroborated_short_title(label, title, text, level, following):
+    number, words = heading_parts(text)
+    if not (following and SECTION_LABEL.fullmatch(label) and number == label.rstrip(".")):
+        return False
+    marker = normalize_extracted_text(following.get("label"))
+    return (
+        re.sub(r"\s+", "", words) in SHORT_SECTION_TITLES
+        and same_heading(text, plain_title(title))
+        and following.get("level") == level + 1
+        and (marker == BODY_LABEL or bool(extract_item_marker(marker)))
+        and same_heading(plain_title(following.get("title")), plain_title(title))
+    )
+
+
+def truncated_formula_title(node, label, title, prior, level, following):
+    """A clipped image title needs the adjacent section and direct item's metadata."""
+    if node.name != "p" or not following or not SECTION_LABEL.fullmatch(label):
+        return False
+    text = normalize_extracted_text(node.get_text())
+    number, words = heading_parts(text)
+    title_number, suffix = heading_parts(plain_title(title))
+    return (
+        number == label.rstrip(".") and not title_number and len(text) <= 140
+        and len(re.sub(r"\s+", "", suffix)) >= 4
+        and re.sub(r"\s+", "", words).endswith(re.sub(r"\s+", "", suffix))
+        and any(img.get("src", "").startswith("data:image/") for img in node.select("img"))
+        and TITLE_PLACEHOLDER.search(title) is not None
+        and not extract_item_marker(words) and not starts_with_section_reference(text)
+        and sibling_follows(prior, number)
+        and following.get("level") == level + 1 and extract_item_marker(following.get("label"))
+        and same_heading(normalize_extracted_text(following.get("title")), title)
+    )
+
+
+def join_heading_separator(node):
+    """Add one space after an attested section number without replacing inline media."""
+    text = node.get_text()
+    match = PRINTED_LABEL.match(text)
+    if match is None or match.end() == len(text) or text[match.end()].isspace():
+        return
+    offset = match.end()
+    for part in node.find_all(string=True):
+        if isinstance(part, Comment):
+            continue
+        if offset <= len(part):
+            part.replace_with(part[:offset] + " " + part[offset:])
+            return
+        offset -= len(part)
+
+
+def ordered_groups(groups):
+    sorts = [group.get("sort") for group in groups]
+    if not sorts or any(type(sort) is not int or sort <= 0 for sort in sorts):
+        raise ValueError("API block order is missing or invalid")
+    ordered = sorted(groups, key=lambda group: group["sort"])
+    if len(set(sorts)) == len(sorts):
+        return [(f"api:{group['sort']}", group) for group in ordered], []
+    # Ties are only repairable if a uniquely attested heading owns the tied child block.
+    squashed = []
+    repairs = []
+    for order, items in groupby(ordered, key=lambda group: group["sort"]):
+        tied = list(items)
+        if len(tied) == 1:
+            squashed.append((f"api:{order}", tied[0]))
+            continue
+        headings = [group for group in tied if SECTION_LABEL.fullmatch(normalize_extracted_text(group.get("label")))]
+        if len(tied) == 2 and len(headings) == 1:
+            parent = headings[0]
+            child = next(group for group in tied if group is not parent)
+            marker = normalize_extracted_text(child.get("label"))
+            nodes = block_parts(parent["contents"])
+            if (type(parent.get("level")) is int and child.get("level") == parent["level"] + 1
+                    and (marker == BODY_LABEL or extract_item_marker(marker))
+                    and same_heading(plain_title(parent["title"]), plain_title(child["title"]))
+                    and len(nodes) == 1 and nodes[0].name == "p"
+                    and normalized_heading(parent["label"].strip(), parent["title"], nodes[0].get_text())):
+                squashed.extend(((f"api:{order}", parent), (f"api:{order}:2", child)))
+                repairs.append({"sort": order, "evidence": "resolved shared sort by heading and direct child"})
+                continue
+        raise ValueError(f"API sort {order}: block order is ambiguous")
+    return squashed, repairs
+
+
+def table_interstitials(groups):
+    """Drop only audited broken NBSP pairs; do not guess how loose words join."""
+    remaining, repairs = [], []
+    i = 0
+    table_scope = None
+    while i < len(groups):
+        block_id, group = groups[i]
+        raw = group.get("contents")
+        scope = group.get("level"), normalize_extracted_text(group.get("title"))
+        if table_scope == scope and group.get("label") == BODY_LABEL and i + 1 < len(groups):
+            successor = groups[i + 1][1]
+            same_scope = successor.get("level") == scope[0] and normalize_extracted_text(successor.get("title")) == scope[1]
+            if (same_scope and successor.get("label") == BODY_LABEL and successor["sort"] == group["sort"] + 1
+                    and normalize_extracted_text(raw) == "nb"
+                    and normalize_extracted_text(successor.get("contents")) == "p;"):
+                repairs.append({"sort": group["sort"], "before": ["nb", "p;"],
+                                "evidence": "discarded split nonbreaking-space artifact immediately after a table"})
+                i += 2
+                continue
+            fragments = groups[i:i + 3]
+            if len(fragments) == 3 and all(
+                    following.get("label") == BODY_LABEL and following.get("level") == scope[0]
+                    and normalize_extracted_text(following.get("title")) == scope[1]
+                    and following["sort"] == group["sort"] + offset
+                    and SHORT_BODY.fullmatch(normalize_extracted_text(following.get("contents")))
+                    for offset, (_, following) in enumerate(fragments)
+            ):
+                raise ValueError(f"API sort {group['sort']}: fragmented text after a table lacks a safe reconstruction")
+        table_scope = scope if isinstance(raw, str) and TABLE_START.search(raw) else None
+        remaining.append((block_id, group))
+        i += 1
+    return remaining, repairs
+
+
+def recover_initial_depth(group, following, elements):
+    """Recognize the root chapter only when the next numbered child corroborates it."""
+    if not following or group.get("sort") != 1 or group.get("level") != 0 or group.get("label") != BODY_LABEL:
+        return None
+    if len(elements) != 1 or elements[0].name != "p" or elements[0].select_one("img"):
+        return None
+    text = normalize_extracted_text(elements[0].get_text())
+    number, words = heading_parts(text)
+    next_label = normalize_extracted_text(following.get("label"))
+    if (number.isascii() and number.isdigit() and words and same_heading(text, plain_title(group["title"]))
+            and following.get("level") == 2 and re.fullmatch(re.escape(number) + r"\.\d+\.?", next_label)):
+        return number
+    return None
+
+
 def api_blocks(snapshot, revision):
     document = snapshot["api"]
     compact = revision.code.replace(" ", "")
     if (document["no"], document["codeType"], str(document["code"])) != (revision.source_id, compact[:3], compact[3:]):
         raise ValueError("The snapshot body and revision identify different books or editions")
-    groups = document["list"]
-    sorts = [g.get("sort") for g in groups]
-    if not sorts or any(not isinstance(n, int) or n <= 0 for n in sorts) or len(set(sorts)) != len(sorts):
-        raise ValueError("API block order is missing or duplicated")
-    blocks, repairs = [], []
+    groups, repairs = ordered_groups(document["list"])
+    groups, repairs_after_tables = table_interstitials(groups)
+    repairs.extend(repairs_after_tables)
+    blocks = []
     image_count, table_count = 0, 0
     appendix_depth = None
-    for group in sorted(groups, key=lambda g: g["sort"]):
+    form = None
+    prior_headings = {}
+    for position, (block_id, group) in enumerate(groups):
         raw = group.get("contents")
         if not isinstance(raw, str):
             raise ValueError("API block contents are not HTML")
         level, order = group["level"], group["sort"]
-        if not isinstance(level, int) or not 1 <= level <= 64:
-            raise ValueError("API block depth is outside the supported range")
         label = normalize_extracted_text(group.get("label"))
         title = normalize_extracted_text(group.get("title"))
         elements = block_parts(raw)
+        following = groups[position + 1][1] if position + 1 < len(groups) else None
+        if type(level) is not int or not 1 <= level <= 64:
+            recovered = recover_initial_depth(group, following, elements) if position == 0 else None
+            if recovered is None:
+                raise ValueError(f"API sort {order}: block depth is outside the supported range")
+            level, label = 1, recovered
+            repairs.append({"sort": order, "evidence": "numbered root confirmed by the following direct child"})
+        if form is not None and level <= form[0]:
+            form = None
         expected = MediaCount()
         expected.feed(raw)
         found = Counter(tag for node in elements for tag in ("img", "table")
                         for _ in range((node.name == tag) + len(node.find_all(tag))))
         if found != expected.tags:
             raise ValueError(f"API sort {order}: HTML parser did not preserve every image and table")
+        if expected.grid != Counter(cell.name for node in elements for cell in node.select("tr, td, th")):
+            raise ValueError(f"API sort {order}: HTML parser changed table row or cell counts")
         seen_title = False
         for part, node in enumerate(elements, start=1):
             text = normalize_extracted_text(node.get_text(" ", strip=True))
             appendix_start = APPENDIX_LABEL.match(label) and same_heading(text, title)
-            printed = PRINTED_LABEL.match(text)
+            printed, words = heading_parts(text)
+            form_start = appendix_depth is not None and level > appendix_depth and FORM_TITLE.fullmatch(text) and same_heading(text, title)
+            contextual_label = (appendix_depth is not None and level > appendix_depth
+                                and (APPENDIX_LABEL.match(re.sub(r"\s+", "", title))
+                                     or (form is not None and same_heading(title, form[1]))))
             appendix_section = (
-                appendix_depth is not None and level > appendix_depth
-                and APPENDIX_LABEL.match(re.sub(r"\s+", "", title))
-                and SECTION_LABEL.fullmatch(label) and printed
-                and printed[0].rstrip(".") == label.rstrip(".")
-                and len(text) > printed.end()
+                contextual_label and SECTION_LABEL.fullmatch(label) and printed == label.rstrip(".")
+                and words and not starts_with_section_reference(text)
             )
+            leading_formula = node.name == "p" and bool(TITLE_PLACEHOLDER.search(title)) and begins_with_numbered_image(node, label)
+            corroboration = normalized_heading(label, title, node.get_text(), leading_formula=leading_formula) if node.name == "p" else None
+            exact = (
+                SECTION_LABEL.fullmatch(label) and printed == label.rstrip(".")
+                and title and same_heading(text, title) and (not starts_with_section_reference(text) or leading_formula)
+            )
+            clipped_title = (
+                not seen_title and not (exact or corroboration)
+                and truncated_formula_title(node, label, title, prior_headings.get(level), level, following)
+            )
+            short_title = node.name == "p" and corroborated_short_title(label, title, text, level, following)
             is_title = node.name == "p" and not seen_title and bool(
-                (SECTION_LABEL.fullmatch(label) and title and same_heading(text, title))
-                or appendix_start or appendix_section
+                exact or corroboration or appendix_start or form_start or appendix_section or clipped_title or short_title
             )
             if is_title:
                 seen_title = True
-                heading = title
+                prior_headings = {depth: value for depth, value in prior_headings.items() if depth < level}
+                if printed and SECTION_LABEL.fullmatch(label):
+                    prior_headings[level] = label.rstrip(".")
+                heading, evidence = text, "API label and title"
                 if appendix_start:
                     appendix_depth = level
+                    form = None
                     heading = re.sub(r"\ubd80\s+\ub85d", "\ubd80\ub85d", title, count=1)
+                elif form_start:
+                    form = (level, title)
+                elif corroboration:
+                    heading, evidence = corroboration
+                elif exact and printed == label.rstrip("."):
+                    heading = title
                 elif appendix_section:
-                    heading = text[:printed.end()] + " " + text[printed.end():].lstrip(". ")
-                elif appendix_depth is not None and level <= appendix_depth:
+                    evidence = "section number inside an explicitly identified appendix or form"
+                elif clipped_title:
+                    evidence = "clipped formula title confirmed by adjacent section and direct item"
+                elif short_title:
+                    evidence = "short section title confirmed by direct body block"
+                if not appendix_start and appendix_depth is not None and level <= appendix_depth:
                     appendix_depth = None
-                if heading != text and len(node.contents) == 1 and isinstance(node.contents[0], NavigableString):
+                    form = None
+                before = normalize_extracted_text(node.get_text())
+                if (heading != before and len(node.contents) == 1 and isinstance(node.contents[0], NavigableString)
+                        and (exact or appendix_start or evidence == "matching section inside display wrapper")):
                     node.string.replace_with(heading)
-                    repairs.append({"sort": order, "before": text, "after": heading, "evidence": "API label and title"})
+                if SECTION_LABEL.fullmatch(label):
+                    join_heading_separator(node)
+                after = normalize_extracted_text(node.get_text())
+                if after != before or (not exact and not appendix_start and not form_start):
+                    repairs.append({"sort": order, "before": before, "after": after, "evidence": evidence})
             marker = extract_item_marker(label) if part == 1 and not is_title else ""
             image_count += (node.name == "img") + len(node.select("img"))
             table_count += (node.name == "table") + len(node.select("table"))
-            blocks.append({"id": f"api:{order}", "part": part, "depth": str(level),
+            blocks.append({"id": block_id, "part": part, "depth": str(level),
                            "title": str(is_title).lower(), "tag": node.name,
                            "html": str(node), "markers": [marker] if marker else []})
         if SECTION_LABEL.fullmatch(label) and not seen_title and elements:
@@ -144,12 +435,17 @@ def compile_one(snapshot, output, work):
     image_refs = re.findall(r'<img src="\.\./\.\./\.\./assets/([a-f0-9]{64}\.[a-z]+)"', markdown)
     if (len(image_refs), len(re.findall(r"<table(?:\s|>)", markdown))) != (image_count, table_count):
         raise ValueError("Emitted Markdown and API body disagree on image or table count")
+    grid = Counter(cell.lower() for block in blocks if block["tag"] == "table" for cell in TABLE_GRID.findall(block["html"]))
+    if grid != Counter(cell.lower() for cell in TABLE_GRID.findall(markdown)):
+        raise ValueError("Emitted Markdown changed table row or cell counts")
     entry.update(
         acquisition="KCSC OpenAPI CodeViewer",
         api_body_sha256=sha(json_text(snapshot["api"])),
         api_updated_at=snapshot["listing"].get("api_updated_at"),
         media_occurrences=image_count, table_count=table_count,
     )
+    if repairs:
+        entry["normalization"] = dict(Counter(repair["evidence"] for repair in repairs))
     changes = plan_document(folder, [rev], lambda r, p: (entry, markdown), allow_missing_metadata=True)
     stage_revision_media(changes, entry, location, output)
     return changes, (rev, folder, location), entry
