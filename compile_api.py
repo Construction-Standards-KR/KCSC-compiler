@@ -41,6 +41,7 @@ SHORT_SECTION_TITLES = {"\ucc38\uc870", "\ucc38\uace0", "\uc758\uc758"}
 TABLE_START = re.compile(r"<table\b", re.I)
 TABLE_GRID = re.compile(r"<(tr|td|th)(?=[\s>])", re.I)
 SHORT_BODY = re.compile(r"[A-Za-z\uac00-\ud7a3]{1,8}")
+DETAILED_CITATION = re.compile(r"^\s*\(\d+\)\s*[\u2460-\u2473]\s*\uc758(?=\s)")
 SNAPSHOT_FILE = re.compile(r"K(?:DS|CS)\d{6}-\d{4}-\d{2}-\d{2}-\d+\.json")
 
 
@@ -280,15 +281,19 @@ def table_interstitials(groups):
                                 "evidence": "discarded split nonbreaking-space artifact immediately after a table"})
                 i += 2
                 continue
-            fragments = groups[i:i + 3]
-            if len(fragments) == 3 and all(
-                    following.get("label") == BODY_LABEL and following.get("level") == scope[0]
-                    and normalize_extracted_text(following.get("title")) == scope[1]
-                    and following["sort"] == group["sort"] + offset
-                    and SHORT_BODY.fullmatch(normalize_extracted_text(following.get("contents")))
-                    for offset, (_, following) in enumerate(fragments)
-            ):
-                raise ValueError(f"API sort {group['sort']}: fragmented text after a table lacks a safe reconstruction")
+            end = i
+            while end < len(groups):
+                following = groups[end][1]
+                if not (following.get("label") == BODY_LABEL and following.get("level") == scope[0]
+                        and normalize_extracted_text(following.get("title")) == scope[1]
+                        and following["sort"] == group["sort"] + end - i
+                        and SHORT_BODY.fullmatch(normalize_extracted_text(following.get("contents")))):
+                    break
+                end += 1
+            if end - i >= 3:
+                last_sort = groups[end - 1][1]["sort"]
+                raise ValueError(f"API sort {group['sort']}-{last_sort} ({scope[1]}): "
+                                 "fragmented text after a table; intact source required")
         table_scope = scope if isinstance(raw, str) and TABLE_START.search(raw) else None
         remaining.append((block_id, group))
         i += 1
@@ -310,6 +315,68 @@ def recover_initial_depth(group, following, elements):
     return None
 
 
+def citation_title_matches(title, text, node):
+    if same_heading(text, plain_title(title)):
+        return True
+    expected = TITLE_PLACEHOLDER.sub("<image>", title)
+    if not expected.endswith("<image>"):
+        return False
+    prefix = []
+    for item in node.descendants:
+        if isinstance(item, Tag) and item.name == "img":
+            if not item.get("src", "").startswith("data:image/"):
+                return False
+            prefix.append("<image>")
+            if same_heading("".join(prefix), expected):
+                return True
+        elif isinstance(item, NavigableString) and not isinstance(item, Comment):
+            prefix.append(str(item))
+    return False
+
+
+def citation_body_span(groups, position, level, title, label, elements, prior, confirmed):
+    """Repair an earlier clause cited as a heading only inside attested sibling bounds."""
+    if not (position and prior and label != prior and (level, label) in confirmed
+            and len(elements) == 1 and elements[0].name == "p"):
+        return None
+    text = normalize_extracted_text(elements[0].get_text(" ", strip=True))
+    number, words = heading_parts(text)
+    if not (number == label and DETAILED_CITATION.match(words) and starts_with_section_reference(text)
+            and citation_title_matches(title, text, elements[0])):
+        return None
+
+    previous = groups[position - 1][1]
+    previous_level = previous.get("level")
+    previous_label = normalize_extracted_text(previous.get("label"))
+    if not (type(previous_level) is int and level < previous_level <= 64
+            and heading_parts(plain_title(previous.get("title")))[0] == prior):
+        return None
+    if previous_label == BODY_LABEL:
+        depth = previous_level
+    elif extract_item_marker(previous_label):
+        depth = previous_level + 1
+    else:
+        return None
+    if depth > 64:
+        return None
+
+    for end in range(position + 1, len(groups)):
+        candidate = groups[end][1]
+        next_label = normalize_extracted_text(candidate.get("label"))
+        next_title = normalize_extracted_text(candidate.get("title"))
+        if (candidate.get("level") == level + 1 and next_label == BODY_LABEL
+                and same_heading(next_title, title)):
+            continue
+        if candidate.get("level") != level or not sibling_follows(prior, next_label.rstrip(".")):
+            break
+        nodes = block_parts(candidate["contents"])
+        if (nodes and nodes[0].name == "p"
+                and normalized_heading(next_label, next_title, nodes[0].get_text())):
+            return depth, end
+        break
+    return None
+
+
 def api_blocks(snapshot, revision):
     document = snapshot["api"]
     compact = revision.code.replace(" ", "")
@@ -323,6 +390,8 @@ def api_blocks(snapshot, revision):
     appendix_depth = None
     form = None
     prior_headings = {}
+    confirmed_headings = set()
+    continuation_depths = {}
     for position, (block_id, group) in enumerate(groups):
         raw = group.get("contents")
         if not isinstance(raw, str):
@@ -338,6 +407,19 @@ def api_blocks(snapshot, revision):
                 raise ValueError(f"API sort {order}: block depth is outside the supported range")
             level, label = 1, recovered
             repairs.append({"sort": order, "evidence": "numbered root confirmed by the following direct child"})
+        if position in continuation_depths:
+            level = continuation_depths.pop(position)
+        elif SECTION_LABEL.fullmatch(label) and appendix_depth is None:
+            prior = prior_headings.get(level)
+            span = citation_body_span(groups, position, level, title, label.rstrip("."), elements,
+                                      prior, confirmed_headings)
+            if span is not None:
+                depth, end = span
+                continuation_depths.update(dict.fromkeys(range(position + 1, end), depth))
+                repairs.append({"sort": order, "last_sort": groups[end - 1][1]["sort"], "section": prior,
+                                "before_depth": level, "after_depth": depth,
+                                "evidence": "citation and continuation kept in body between verified sibling sections"})
+                level, label = depth, BODY_LABEL
         if form is not None and level <= form[0]:
             form = None
         expected = MediaCount()
@@ -380,6 +462,8 @@ def api_blocks(snapshot, revision):
                 prior_headings = {depth: value for depth, value in prior_headings.items() if depth < level}
                 if printed and SECTION_LABEL.fullmatch(label):
                     prior_headings[level] = label.rstrip(".")
+                    if appendix_depth is None:
+                        confirmed_headings.add((level, label.rstrip(".")))
                 heading, evidence = text, "API label and title"
                 if appendix_start:
                     appendix_depth = level

@@ -65,6 +65,45 @@ class ApiCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicts"):
             self.blocks([{"sort": 1, "level": 2, "label": "1.1", "title": citation, "contents": f"<p>{citation}</p>"}])
 
+    def test_citation_and_formula_remain_under_previous_section_item(self):
+        citation = "1.1(1)\u2460\uc758 \uae30\uc900\uc744 \ub530\ub978\ub2e4."
+        bodies = "\ubcf8\ubb38"
+        groups = [
+            {"sort": 1, "level": 2, "label": "1.1", "title": "1.1 Earlier", "contents": "<p>1.1 Earlier</p>"},
+            {"sort": 2, "level": 2, "label": "1.2", "title": "1.2 Current", "contents": "<p>1.2 Current</p>"},
+            {"sort": 3, "level": 3, "label": "(1)", "title": "1.2 Current", "contents": "<p>(1) Applies.</p>"},
+            {"sort": 4, "level": 2, "label": "1.1", "title": citation.replace("1.1", "1.1 "),
+             "contents": f'<p>{citation} <img src="formula-a.gif"></p>'},
+            {"sort": 5, "level": 3, "label": bodies, "title": citation,
+             "contents": '<p><img src="formula-b.gif"> (1.2-1)</p>'},
+            {"sort": 6, "level": 2, "label": "1.3", "title": "1.3 Next", "contents": "<p>1.3 Next</p>"},
+        ]
+        for previous in (groups[2], groups[2] | {"label": bodies, "level": 4, "contents": "<p>Applies.</p>"}):
+            with self.subTest(previous=previous["label"]):
+                _, (blocks, repairs, images, _) = self.blocks([*groups[:2], previous, *groups[3:]])
+                actual = parse_blocks(blocks)
+                self.assertEqual([(b.depth, b.is_title) for b in actual[3:]], [(4, False), (4, False), (2, True)])
+                self.assertIn(citation, actual[3].text)
+                self.assertEqual(images, 2)
+                repair = next(entry for entry in repairs if entry["sort"] == 4)
+                self.assertEqual((repair["section"], repair["last_sort"], repair["after_depth"]), ("1.2", 5, 4))
+
+        clipped = citation + " <\uadf8\ub9bc>"
+        with_formula = groups[3] | {"title": clipped,
+                                    "contents": f'<p>{citation} <img src="data:image/gif;base64,QQ=="> rest.</p>'}
+        continuation = groups[4] | {"title": clipped}
+        _, (blocks, _, images, _) = self.blocks([*groups[:3], with_formula, continuation, groups[-1]])
+        self.assertIn("rest.", parse_blocks(blocks)[3].text)
+        self.assertEqual(images, 2)
+
+        for invalid in (groups[:-1], groups[1:], [*groups[:2], groups[2] | {"title": "1.1 Earlier"}, *groups[3:]],
+                        [*groups[:4], groups[4] | {"label": "(2)"}, groups[5]],
+                        [*groups[:3], with_formula | {"title": clipped.replace("1.1", "1.2")}, continuation, groups[-1]],
+                        [*groups[:-1], groups[-1] | {"contents": "<p>1.3 Other</p>"}]):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "API sort 4: printed heading conflicts"):
+                    self.blocks(invalid)
+
     def test_particle_following_a_numbered_formula_is_not_a_citation(self):
         heading = "\uc5d0 \ub300\ud55c \uacc4\uc218"
         _, (blocks, _, images, _) = self.blocks([
@@ -159,6 +198,6 @@ class ApiCompilerTests(unittest.TestCase):
         ])
         self.assertEqual([row["id"] for row in blocks], ["api:1", "api:2", "api:5"])
         self.assertEqual(tables, 1)
-        with self.assertRaisesRegex(ValueError, "fragmented"):
+        with self.assertRaisesRegex(ValueError, r"API sort 3-6 \(1\. Scope\): fragmented.*intact source required"):
             self.blocks([head, table, *(body | {"sort": i, "contents": text}
-                                        for i, text in enumerate(("One", "Two", "Three"), 3))])
+                                        for i, text in enumerate(("One", "Two", "Three", "Four"), 3))])
