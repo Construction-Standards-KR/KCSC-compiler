@@ -13,11 +13,12 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from archive_core import (
     archive_derived_text, atomic_write, build_revision, json_text, plan_derived_outputs, plan_document,
-    revision_sources, sha, stage_revision_media, verified_archive,
+    publish_files, revision_sources, sha, stage_revision_media, verified_archive,
 )
 from content_markup import extract_item_marker, normalize_extracted_text
 from derived import build_keywords
 from formula_ocr import source_formula_changes
+from formula_render import render_archive
 from media_archive import MediaArchive
 from normalize import extract_ruleunits, parse_blocks, prepare
 from ruleunit_lib.code_utils import starts_with_section_reference
@@ -565,17 +566,6 @@ def batch_snapshots(manifest, spool):
         yield snapshot, rev, compact
 
 
-def publish_files(changes):
-    changed = 0
-    for path, content in sorted(changes.items(), key=lambda item: item[0].name == "index.json"):
-        old = path.read_bytes() if path.exists() else None
-        new = content if isinstance(content, bytes) else content.encode("utf-8")
-        if old != new and (isinstance(content, bytes) or old is None or path.read_text(encoding="utf-8") != content):
-            atomic_write(path, content)
-            changed += 1
-    return changed
-
-
 def compile_batch(spool, output, work):
     manifest = load_batch(spool, output, work)
     index_path = output / "_inventory" / "api_tracking.json"
@@ -608,7 +598,10 @@ def compile_batch(spool, output, work):
     stats = plan_derived_outputs(changes, pending, output)
     changes[output / "_inventory" / "books.json"] = json_text(read(spool / "books.json"))
     changes[index_path] = json_text(tracking)
-    report = {"compiled": compiled, "failures": failures, "derived": stats, "changed_files": publish_files(changes),
+    changed = publish_files(changes)
+    rendered = render_archive(output, {row["code"] for row in compiled}) if compiled else {}
+    report = {"compiled": compiled, "failures": failures, "derived": stats,
+              "changed_files": changed + rendered.get("rendered_files", 0), **rendered,
               "tracking": dict(Counter(entry["status"] for entry in tracking["books"].values()))}
     atomic_write(work / "last_run.json", json_text(report))
     return report

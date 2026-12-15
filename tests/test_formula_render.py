@@ -1,0 +1,96 @@
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from archive_core import atomic_write, json_text, sha
+from formula_ocr import discover
+from formula_render import formula_path, image_markdown_path, load_latex, render_archive, render_markdown
+from media_archive import latest_document
+
+
+class FormulaRenderingTests(unittest.TestCase):
+    equation = "a" * 64 + ".gif"
+    missing = "b" * 64 + ".gif"
+    key = "2026-02-23-5915"
+
+    def image(self, filename):
+        return f'<img src="../../../assets/{filename}" alt="KCSC image">'
+
+    def edition(self, archive, source):
+        book = archive / "KDS" / "KDS314020"
+        revision = book / "revisions" / f"{self.key}.md"
+        atomic_write(revision, source)
+        atomic_write(book / "latest.md", latest_document(source))
+        atomic_write(book / "index.json", json_text({
+            "schema": 1, "code": "KDS 31 40 20", "latest_key": self.key, "revisions": [{
+                "key": self.key, "markdown_sha256": sha(source),
+                "latest_markdown_sha256": sha(latest_document(source)),
+                "media": [self.equation, self.missing], "derived_sha256": {"catalogue": "original"},
+            }],
+        }))
+        return book, revision
+
+    def test_numbered_and_inline_math_use_latex_and_missing_values_use_images(self):
+        image = self.image(self.equation)
+        missing = self.image(self.missing)
+        latex = r"\frac{a_i}{b} < 7"
+        inline = "$" + chr(96) + latex + chr(96) + "$"
+        lines = [
+            f"{image} (4.2-1)", "", f"{missing} (4.2-2)", "", "A paragraph.",
+            f"Use {image} in this calculation.", "",
+            f"<table><tr><td>{image}</td><td>{missing}</td></tr></table>", "",
+            "Then see the illustration.", "", image, "", "\uadf8\ub9bc 4.2-1",
+        ]
+        markdown = "\n".join(lines)
+        rendered = render_markdown(markdown, {self.equation: latex}.get)
+        self.assertIn("$$\n" + latex + r" \tag{4.2-1}" + "\n$$", rendered)
+        self.assertIn(f"Use {inline} in this calculation.", rendered)
+        self.assertIn(f"<td><code>{latex.replace('<', '&lt;')}</code></td><td>{missing}</td>", rendered)
+        self.assertIn(f"{missing} (4.2-2)", rendered)
+        self.assertIn(f"{image}\n\n\uadf8\ub9bc 4.2-1", rendered)
+
+    def test_archive_updates_hashes_reuses_the_original_and_restores_image_on_cache_removal(self):
+        source = f"{self.image(self.equation)} (4.2-1)\n\n{self.image(self.missing)} (4.2-2)\n"
+        with TemporaryDirectory() as folder:
+            archive = Path(folder)
+            book, revision = self.edition(archive, source)
+            cache = formula_path(archive, self.equation)
+            atomic_write(cache, json_text({"schema": 1, "kind": "latex", "value": r"\frac{a}{b}"}))
+
+            self.assertEqual(render_archive(archive), {"rendered_editions": 1, "rendered_files": 4})
+            displayed = revision.read_text()
+            latest = (book / "latest.md").read_text()
+            index = json.loads((book / "index.json").read_text())["revisions"][0]
+            self.assertEqual(index["markdown_sha256"], sha(displayed))
+            self.assertEqual(index["latest_markdown_sha256"], sha(latest))
+            self.assertEqual(index["image_markdown_sha256"], sha(source))
+            self.assertEqual(index["derived_sha256"], {"catalogue": "original"})
+            self.assertEqual(image_markdown_path(revision).read_text(), source)
+            self.assertEqual(list(discover(archive, set())), [self.equation, self.missing])
+            self.assertEqual(render_archive(archive)["rendered_editions"], 0)
+
+            atomic_write(cache, json_text({"schema": 1, "kind": "latex", "value": "x^2"}))
+            self.assertEqual(render_archive(archive)["rendered_editions"], 1)
+            self.assertIn("x^2", revision.read_text())
+            cache.unlink()
+            self.assertEqual(render_archive(archive)["rendered_editions"], 1)
+            self.assertEqual(revision.read_text(), source)
+            self.assertEqual((book / "latest.md").read_text(), latest_document(source))
+
+    def test_invalid_or_non_latex_records_stay_as_images(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "formula.json"
+            examples = (("uncertain", "x=1"), ("latex", r"\href{https://example.test}{x}"),
+                        ("latex", "x $$"), ("latex", r"\frac{a}{b"), ("latex", ""))
+            for kind, value in examples:
+                with self.subTest(value=value):
+                    atomic_write(path, json_text({"schema": 1, "kind": kind, "value": value}))
+                    self.assertIsNone(load_latex(path))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,7 +7,6 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
-import re
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -15,18 +14,15 @@ from dotenv import dotenv_values
 from PIL import Image, ImageOps
 
 from archive_core import atomic_write, json_text
-from citation_parser import OBJECT, OBJECT_CAPTION
+from formula_render import (
+    BOOK_CODE, NUMBERED_IMAGE, REVISION_KEY, figure_contexts, formula_path, image_markdown_path, render_archive,
+)
 from media_archive import verified_media
 
 
 MODEL = "gemini-3.6-flash"
 ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
 BATCH_SIZE = 12
-BOOK_CODE = re.compile(r"K(?:DS|CS)\d{6}")
-NUMBERED_IMAGE = re.compile(
-    rf'<img src="\.\./\.\./\.\./assets/(?P<file>[a-f0-9]{{64}}\.(?:png|gif|jpg|webp|bmp|tiff))"'
-    rf'[^>]*>\s*\({OBJECT}\)', re.I,
-)
 KINDS = ("latex", "text", "image", "uncertain")
 PROMPT = (
     "For each image, return its id, kind, and value. Choose latex for a printed mathematical "
@@ -51,10 +47,6 @@ class OcrError(Exception):
     """OCR could not complete. Records already saved can be reused on a later run."""
 
 
-def formula_path(archive, filename):
-    return archive / "formulas" / f"{filename.split('.', 1)[0]}.json"
-
-
 def source_formula_changes(archive, formulas):
     changes = {}
     for filename, script in formulas.items():
@@ -72,24 +64,22 @@ def source_formula_changes(archive, formulas):
     return changes
 
 
-def is_figure_caption(line):
-    caption = OBJECT_CAPTION.match(line)
-    return caption is not None and caption[1] == "\uadf8\ub9bc"
-
-
 def numbered_images(markdown):
-    lines = [line.strip() for line in markdown.splitlines() if line.strip()]
+    lines = markdown.splitlines()
+    figures = figure_contexts(lines)
     for index, line in enumerate(lines):
-        image = NUMBERED_IMAGE.fullmatch(line)
-        if image and not any(is_figure_caption(neighbor) for neighbor in lines[max(index - 1, 0):index + 2]):
+        image = NUMBERED_IMAGE.fullmatch(line.strip())
+        if image and index not in figures:
             yield image["file"]
 
 
 def discover(archive, books):
     paths = (path for prefix in ("KDS", "KCS") for path in (archive / prefix).glob("*/revisions/*.md")
-             if BOOK_CODE.fullmatch(path.parents[1].name) and (not books or path.parents[1].name in books))
+             if REVISION_KEY.fullmatch(path.stem) and BOOK_CODE.fullmatch(path.parents[1].name)
+             and (not books or path.parents[1].name in books))
     for path in sorted(paths, key=lambda path: (path.name, path.parents[1].name), reverse=True):
-        yield from numbered_images(path.read_text(encoding="utf-8"))
+        source = image_markdown_path(path)
+        yield from numbered_images((source if source.is_file() else path).read_text(encoding="utf-8"))
 
 
 def png_for_ocr(archive, filename):
@@ -207,16 +197,22 @@ def main():
     parser.add_argument("--limit", type=int, default=120, help="Stop after sending this many uncached images")
     parser.add_argument("--book", action="append", default=[], help="Restrict to a compact KCSC book code")
     parser.add_argument("--env-file", type=Path, help="Read a local Gemini key from this file")
+    parser.add_argument("--render-only", action="store_true", help="Update Markdown from saved LaTeX without calling Gemini")
     args = parser.parse_args()
-    if args.limit < 1 or any(not BOOK_CODE.fullmatch(book) for book in args.book):
+    if (not args.render_only and args.limit < 1) or any(not BOOK_CODE.fullmatch(book) for book in args.book):
         parser.error("a positive limit and valid book codes are required")
+    archive, books = args.archive.resolve(), set(args.book)
+    if args.render_only:
+        print(json_text(render_archive(archive, books)), end="")
+        return
     key = os.getenv("GEMINI_API_KEY")
     if not key and args.env_file:
         values = dotenv_values(args.env_file)
         key = values.get("GEMINI_API_KEY") or values.get("gemini_api_key")
     if not key:
         parser.error("GEMINI_API_KEY is required")
-    report = backfill(args.archive.resolve(), key, args.limit, set(args.book))
+    report = backfill(archive, key, args.limit, books)
+    report.update(render_archive(archive, books))
     print(json_text(report), end="")
     if "error" in report:
         raise SystemExit(1)

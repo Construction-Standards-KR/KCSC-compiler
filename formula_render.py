@@ -1,0 +1,172 @@
+"""Materialize stored LaTeX in archived Markdown, with original images as fallback."""
+
+from html import escape
+import json
+import re
+
+from archive_core import json_text, publish_files, sha
+from citation_parser import OBJECT, OBJECT_CAPTION
+from media_archive import NAME, REVISION_ASSET_PREFIX, latest_document
+
+
+BOOK_CODE = re.compile(r"K(?:DS|CS)\d{6}")
+REVISION_KEY = re.compile(r"\d{4}-\d{2}-\d{2}-\d+")
+ARCHIVED_IMAGE = rf'<img src="{re.escape(REVISION_ASSET_PREFIX)}(?P<file>{NAME.pattern})"[^>]*>'
+NUMBERED_IMAGE = re.compile(rf"{ARCHIVED_IMAGE}\s*\((?P<number>{OBJECT})\)", re.I)
+IMAGE_OR_TABLE = re.compile(rf"(?P<table></?table\b[^>]*>)|{ARCHIVED_IMAGE}", re.I)
+NON_MATH_COMMAND = re.compile(r"\\(?:tag|label|ref|eqref|require|href|url|includegraphics|"
+                              r"html\w*|class|cssId|style|def|gdef|edef|xdef|newcommand|renewcommand)\b")
+
+
+def formula_path(archive, filename):
+    return archive / "formulas" / f"{filename.split('.', 1)[0]}.json"
+
+
+def image_markdown_path(path):
+    return path.with_suffix(".source.md")
+
+
+def is_figure_caption(line):
+    caption = OBJECT_CAPTION.match(line.strip())
+    return caption is not None and caption[1] == "\uadf8\ub9bc"
+
+
+def figure_contexts(lines):
+    nonblank = [(index, line) for index, line in enumerate(lines) if line.strip()]
+    return {index for position, (index, _) in enumerate(nonblank)
+            if any(is_figure_caption(line) for _, line in nonblank[max(position - 1, 0):position + 2])}
+
+
+def load_latex(path):
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("schema") != 1 or record.get("kind") != "latex":
+        return None
+    source = record.get("value")
+    if not isinstance(source, str) or len(source) > 8000 or any(ch in source for ch in ("$", "\x60", "\x00")):
+        return None
+    latex = " ".join(line.strip() for line in source.splitlines()).strip()
+    if not latex or NON_MATH_COMMAND.search(latex) or re.search(r"(?<!\\)%", latex):
+        return None
+    depth = 0
+    for token in re.findall(r"\\[{}\\]|[{}]", latex):
+        if token == "{":
+            depth += 1
+        elif token == "}":
+            depth -= 1
+            if depth < 0:
+                return None
+    return latex if depth == 0 else None
+
+
+def render_markdown(markdown, latex_for):
+    if not any(latex_for(match["file"]) for match in IMAGE_OR_TABLE.finditer(markdown) if match["file"]):
+        return markdown
+    lines = markdown.splitlines(keepends=True)
+    figures = figure_contexts(lines)
+    table_depth = 0
+    rendered = []
+
+    def inline(match):
+        nonlocal table_depth
+        tag = match["table"]
+        if tag:
+            table_depth = max(0, table_depth - 1) if tag.startswith("</") else table_depth + 1
+            return tag
+        if keep_image:
+            return match[0]
+        latex = latex_for(match["file"])
+        if not latex:
+            return match[0]
+        if table_depth:
+            return f"<code>{escape(latex, quote=False)}</code>"
+        # GitHub's inline math with code delimiters preserves TeX underscores and backslashes.
+        return f"$`{latex}`$"
+
+    for index, line in enumerate(lines):
+        # A shared asset may still be used as a figure in this particular document.
+        keep_image = index in figures
+        numbered = NUMBERED_IMAGE.fullmatch(line.strip()) if not keep_image and table_depth == 0 else None
+        if numbered:
+            latex = latex_for(numbered["file"])
+            if latex:
+                rendered.append(f"$$\n{latex} \\tag{{{numbered['number']}}}\n$$")
+                if line.endswith("\n"):
+                    rendered.append("\n")
+                continue
+        rendered.append(IMAGE_OR_TABLE.sub(inline, line))
+    return "".join(rendered)
+
+
+def render_book(index_path, latex_for):
+    directory = index_path.parent
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    changes = {}
+    editions = 0
+    for entry in data["revisions"]:
+        key = entry["key"]
+        if not REVISION_KEY.fullmatch(key):
+            raise ValueError(f"Invalid archived revision key: {directory.name}")
+        path = directory / "revisions" / f"{key}.md"
+        source_path = image_markdown_path(path)
+        source_digest = entry.get("image_markdown_sha256")
+        has_source = source_path.is_file()
+        if not source_digest and not has_source and "media" in entry and not any(map(latex_for, entry["media"])):
+            continue
+        current = path.read_text(encoding="utf-8")
+        if source_digest or has_source:
+            source = source_path.read_text(encoding="utf-8")
+            # An interrupted first render can leave a backup before the index is updated.
+            if sha(source) != (source_digest or entry["markdown_sha256"]):
+                raise ValueError(f"Original image Markdown checksum mismatch: {path.name}")
+        else:
+            source = current
+
+        rendered = render_markdown(source, latex_for)
+        rendered_digest = sha(rendered)
+        if sha(current) != entry["markdown_sha256"] and (not has_source or current != rendered):
+            raise ValueError(f"Archived Markdown checksum mismatch: {path.name}")
+        if rendered_digest == entry["markdown_sha256"]:
+            continue
+
+        if not source_digest:
+            entry["image_markdown_sha256"] = sha(source)
+            if not has_source:
+                changes[source_path] = source
+        changes[path] = rendered
+        if key == data["latest_key"]:
+            latest = directory / "latest.md"
+            latest_body = latest_document(rendered)
+            actual_latest = latest.read_text(encoding="utf-8")
+            expected_latest = entry.get("latest_markdown_sha256", entry["markdown_sha256"])
+            if sha(actual_latest) != expected_latest and (not has_source or actual_latest != latest_body):
+                raise ValueError(f"Latest Markdown checksum mismatch: {directory.name}")
+            changes[latest] = latest_body
+            entry["latest_markdown_sha256"] = sha(latest_body)
+        entry["markdown_sha256"] = rendered_digest
+        editions += 1
+    if changes:
+        changes[index_path] = json_text(data)
+    return changes, editions
+
+
+def render_archive(archive, books=()):
+    records = {path.stem: latex for path in (archive / "formulas").glob("*.json")
+               if (latex := load_latex(path))}
+
+    def latex_for(filename):
+        return records.get(filename.split(".", 1)[0])
+
+    changes = {}
+    editions = 0
+    for prefix in ("KDS", "KCS"):
+        for index in sorted((archive / prefix).glob("*/index.json")):
+            book = index.parent.name
+            if not BOOK_CODE.fullmatch(book) or (books and book not in books):
+                continue
+            book_changes, count = render_book(index, latex_for)
+            changes.update(book_changes)
+            editions += count
+    return {"rendered_editions": editions, "rendered_files": publish_files(changes)}

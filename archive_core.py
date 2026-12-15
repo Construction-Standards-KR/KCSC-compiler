@@ -43,6 +43,17 @@ def atomic_write(path, content):
         temp.unlink(missing_ok=True)
 
 
+def publish_files(changes):
+    changed = 0
+    for path, content in sorted(changes.items(), key=lambda item: item[0].name == "index.json"):
+        old = path.read_bytes() if path.exists() else None
+        new = content if isinstance(content, bytes) else content.encode("utf-8")
+        if old != new and (isinstance(content, bytes) or old is None or path.read_text(encoding="utf-8") != content):
+            atomic_write(path, content)
+            changed += 1
+    return changed
+
+
 def verified_archive(directory, revisions, *, allow_missing_metadata=False):
     index_path = directory / "index.json"
     if not index_path.exists():
@@ -63,6 +74,9 @@ def verified_archive(directory, revisions, *, allow_missing_metadata=False):
         path = directory / "revisions" / f"{key}.md"
         if sha(path.read_text(encoding="utf-8")) != entry["markdown_sha256"]:
             raise ValueError(f"Archived Markdown hash mismatch: {path.name}")
+        image_digest = entry.get("image_markdown_sha256")
+        if image_digest and sha(path.with_suffix(".source.md").read_text(encoding="utf-8")) != image_digest:
+            raise ValueError(f"Original image Markdown checksum mismatch: {path.name}")
         if "derived_sha256" in entry:
             for kind in DERIVED_FILES:
                 archive_derived_text(directory / "revisions", entry, kind)
