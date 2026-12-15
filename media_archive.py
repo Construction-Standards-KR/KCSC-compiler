@@ -21,6 +21,7 @@ class MediaArchive:
         self.directory = directory
         self.files = {}
         self.sources = {}
+        self.formulas = {}
 
     def render(self, node):
         source = node.get("src", "")
@@ -46,7 +47,10 @@ class MediaArchive:
             path.write_bytes(data)
             self.files[filename] = path
             self.sources[source] = filename
-        alt = escape(node.get("alt") or node.get("data-script") or "KCSC image", quote=True)
+        script = node.get("data-script", "").strip()
+        if script:
+            self.formulas.setdefault(filename, script)
+        alt = escape(node.get("alt") or script or "KCSC image", quote=True)
         return f'<img src="{REVISION_ASSET_PREFIX}{filename}" alt="{alt}">'
 
 

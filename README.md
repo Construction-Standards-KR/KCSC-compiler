@@ -1,6 +1,6 @@
 # KCSC 오프라인 컴파일러
 
-[KCSC-pipeline](https://github.com/Construction-Standards-KR/KCSC-pipeline)이 수집한 API 스냅샷을 [KCSC 아카이브](https://github.com/Construction-Standards-KR/KCSC)의 판본별 Markdown, 원본 이미지, 색인어와 참조관계로 변환합니다. 컴파일러는 KCSC API 키나 브라우저를 사용하지 않습니다.
+[KCSC-pipeline](https://github.com/Construction-Standards-KR/KCSC-pipeline)이 수집한 API 스냅샷을 [KCSC 아카이브](https://github.com/Construction-Standards-KR/KCSC)의 판본별 Markdown, 원본 이미지, 색인어와 참조관계로 변환합니다. 오프라인 본문 변환은 KCSC API 키나 브라우저를 사용하지 않습니다.
 
 ## 입력과 출력
 
@@ -17,6 +17,18 @@
 - API 응답의 책자 코드와 원천 ID를 대조한 뒤 표시된 순서와 절 번호를 보존합니다. 번호와 앞뒤 절·본문이 근거를 제공하는 경우에만 제목 또는 본문을 보정합니다.
 - 표의 행·셀과 이미지 개수를 확인하고 원본 이미지 바이트를 보관합니다. 원문 일부가 손실되어 근거 없이 복원해야 하는 경우에는 사유를 남기고 발행을 보류합니다.
 - 절·식·표·그림 참조는 해당 번호와 판본이 확인될 때 연결합니다. 책자만 언급된 경우는 제외하고 미확인 대상은 별도로 기록합니다.
+
+## 수식 이미지 문자 변환
+
+원천의 `data-script`가 있으면 이미지 SHA-256에 연결해 보관합니다. 별도 Gemini OCR 단계는 본문에서 식 번호가 붙은 독립 이미지 중 그림 캡션이 없고 저장된 결과도 없는 이미지만 처리합니다. 식 번호나 판본이 달라도 같은 이미지의 기록은 재사용합니다. 원본 Markdown은 이미지와 식 번호를 계속 표시합니다.
+
+결과는 아카이브 `data/formulas/<이미지 SHA-256>.json`에 저장합니다. `latex`와 `text`는 검수 전 OCR 결과입니다. 모델이 그림으로 분류했거나 판독을 확신하지 못하면 `image` 또는 `uncertain`으로 기록하며 같은 이미지를 반복 호출하지 않습니다. 사람이 수정한 기록에는 `reviewed: true`를 표시할 수 있습니다.
+
+이미 보관한 한 책자에서 최대 12개를 변환하는 예시입니다. 환경 변수 `GEMINI_API_KEY`를 사용하거나 `--env-file`에 로컬 설정 파일을 지정합니다.
+
+```sh
+python -B formula_ocr.py --archive ../KCSC/data --book KDS314020 --limit 12 --env-file ../../.env
+```
 
 ## 로컬 변환
 

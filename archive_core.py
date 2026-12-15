@@ -15,7 +15,7 @@ if not (HERE / "ruleunit_lib").is_dir():
 
 from derived import TargetCatalogue, build_keywords, build_references, build_sources, make_catalogue
 from source_model import parse_date
-from media_archive import MediaArchive, latest_document, verified_media
+from media_archive import latest_document, verified_media
 from normalize import as_markdown, extract_ruleunits, parse_blocks, prepare
 
 
@@ -98,7 +98,7 @@ def plan_document(directory, revisions, build, *, allow_missing_metadata=False):
     return changes
 
 
-def build_revision(revision, previous, rules, work, raw_blocks, *, archive_media=False):
+def build_revision(revision, previous, rules, work, raw_blocks, *, media=None):
     work.mkdir(parents=True, exist_ok=True)
     raw_text = json_text({"source": revision.metadata(), "blocks": raw_blocks})
     atomic_write(work / "source.json", raw_text)
@@ -115,7 +115,6 @@ def build_revision(revision, previous, rules, work, raw_blocks, *, archive_media
                 if not isinstance(minimum, int) or minimum <= 0 or len(codes) < minimum:
                     raise ValueError(f"Ruleunit count fell by more than 20%: {old_count} -> {len(codes)}")
         raw_hash = sha(raw_text)
-        media = MediaArchive(work / "assets") if archive_media else None
         markdown = as_markdown(revision, blocks, raw_hash, media)
         if len(markdown.encode("utf-8")) > 20_000_000:
             raise ValueError("Markdown exceeds the archive's size limit")

@@ -48,7 +48,7 @@ def inline(node):
     if node.name == "img":
         if node.get("src"):
             return str(node)
-        return "<" + node["data-script"] + ">" if node.get("data-script") else str(node)
+        return node.get("data-script") or str(node)
     if node.name == "key" and node.get("data-doccode"):
         values = [node["data-doccode"], node.get("data-docpart", "")]
         return "<key " + " ".join(value for value in values if value) + ">"

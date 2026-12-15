@@ -55,6 +55,15 @@ class ApiCompilerTests(unittest.TestCase):
         self.assertTrue(body.text.startswith('A.1 <img src="formula.gif"'))
         self.assertEqual(images, 1)
 
+    def test_formula_with_source_script_and_no_image_is_rendered_as_text(self):
+        rev, (blocks, _, images, tables) = self.blocks([
+            {"sort": 1, "level": 1, "label": "1.", "title": "1. Scope", "contents": "<p>1. Scope</p>"},
+            {"sort": 2, "level": 2, "label": "\ubcf8\ubb38", "title": "1. Scope",
+             "contents": '<p><img data-script="a over b"> (1.1-1)</p>'},
+        ])
+        self.assertEqual((images, tables), (0, 0))
+        self.assertIn("a over b (1.1-1)", as_markdown(rev, parse_blocks(blocks), "digest"))
+
     def test_no_heading_from_number_only_when_text_differs(self):
         with self.assertRaisesRegex(ValueError, "conflicts"):
             self.blocks([{"sort": 1, "level": 2, "label": "1.1", "title": "1.1 Heading",

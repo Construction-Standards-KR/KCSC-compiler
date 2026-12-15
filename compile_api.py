@@ -17,6 +17,8 @@ from archive_core import (
 )
 from content_markup import extract_item_marker, normalize_extracted_text
 from derived import build_keywords
+from formula_ocr import source_formula_changes
+from media_archive import MediaArchive
 from normalize import extract_ruleunits, parse_blocks, prepare
 from ruleunit_lib.code_utils import starts_with_section_reference
 from source_model import KEYWORD_EXTRACTOR, Revision
@@ -494,7 +496,8 @@ def api_blocks(snapshot, revision):
                 if after != before or (not exact and not appendix_start and not form_start):
                     repairs.append({"sort": order, "before": before, "after": after, "evidence": evidence})
             marker = extract_item_marker(label) if part == 1 and not is_title else ""
-            image_count += (node.name == "img") + len(node.select("img"))
+            images = [node] if node.name == "img" else node.select("img")
+            image_count += sum(bool(image.get("src")) or not image.get("data-script") for image in images)
             table_count += (node.name == "table") + len(node.select("table"))
             blocks.append({"id": block_id, "part": part, "depth": str(level),
                            "title": str(is_title).lower(), "tag": node.name,
@@ -514,7 +517,8 @@ def compile_one(snapshot, output, work):
     previous = max((entry for entry in published if entry["key"] < rev.key), key=lambda e: e["key"], default=None)
     location = work / compact / rev.key
     blocks, repairs, image_count, table_count = api_blocks(snapshot, rev)
-    entry, markdown = build_revision(rev, previous, {}, location, blocks, archive_media=True)
+    media = MediaArchive(location / "assets")
+    entry, markdown = build_revision(rev, previous, {}, location, blocks, media=media)
     atomic_write(location / "api_repairs.json", json_text(repairs))
     image_refs = re.findall(r'<img src="\.\./\.\./\.\./assets/([a-f0-9]{64}\.[a-z]+)"', markdown)
     if (len(image_refs), len(re.findall(r"<table(?:\s|>)", markdown))) != (image_count, table_count):
@@ -532,6 +536,7 @@ def compile_one(snapshot, output, work):
         entry["normalization"] = dict(Counter(repair["evidence"] for repair in repairs))
     changes = plan_document(folder, [rev], lambda r, p: (entry, markdown), allow_missing_metadata=True)
     stage_revision_media(changes, entry, location, output)
+    changes.update(source_formula_changes(output, media.formulas))
     return changes, (rev, folder, location), entry
 
 
