@@ -96,6 +96,27 @@ class FormulaOcrTests(unittest.TestCase):
         self.assertTrue(formula_path(self.archive, first).exists())
         self.assertFalse(formula_path(self.archive, second).exists())
 
+    def test_incomplete_response_splits_batch_and_keeps_image_if_singleton_fails(self):
+        first, second = self.asset(40), self.asset(41)
+        self.edition("2026-01-01-1", f"{self.img(first)} (4.2-1)", f"{self.img(second)} (4.2-2)")
+        incomplete = {"modelVersion": "test-model", "candidates": [{"finishReason": "MAX_TOKENS"}]}
+        complete = {"modelVersion": "test-model", "candidates": [{
+            "finishReason": "STOP", "content": {"parts": [{
+                "text": json.dumps([{"id": "eq01", "kind": "latex", "value": "a"}]),
+            }]},
+        }]}
+        responses = [BytesIO(json.dumps(data).encode()) for data in (incomplete, complete, incomplete)]
+        with patch("formula_ocr.urlopen", side_effect=responses) as request:
+            report = backfill(self.archive, "key", 12)
+            self.assertEqual((report["submitted"], report["latex"], report["uncertain"], report["requests"]),
+                             (2, 1, 1, 3))
+            self.assertEqual(backfill(self.archive, "key", 12)["cached"], 2)
+            self.assertEqual(request.call_count, 3)
+        self.assertEqual(json.loads(formula_path(self.archive, first).read_text())["value"], "a")
+        fallback = json.loads(formula_path(self.archive, second).read_text())
+        self.assertEqual((fallback["kind"], fallback["value"]), ("uncertain", ""))
+        self.assertIn("MAX_TOKENS", fallback["ocr_error"])
+
     def test_rejects_missing_and_duplicate_results(self):
         row = {"id": "eq01", "kind": "latex", "value": "a"}
         for response in ([row], [row, row]):

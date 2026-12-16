@@ -47,6 +47,12 @@ class OcrError(Exception):
     """OCR could not complete. Records already saved can be reused on a later run."""
 
 
+class IncompleteBatch(OcrError):
+    def __init__(self, model, reason):
+        super().__init__(reason)
+        self.model = model
+
+
 def source_formula_changes(archive, formulas):
     changes = {}
     for filename, script in formulas.items():
@@ -137,31 +143,54 @@ def transcribe(images, api_key):
     except (URLError, TimeoutError, ValueError):
         raise OcrError("Gemini response could not be read") from None
     try:
+        model = str(data.get("modelVersion") or MODEL)
+        feedback = data.get("promptFeedback") or {}
+        if not data.get("candidates") and (reason := feedback.get("blockReason")):
+            raise IncompleteBatch(model, f"Gemini prompt block reason: {reason}")
         candidate = data["candidates"][0]
-        if candidate["finishReason"] != "STOP":
-            raise OcrError("Gemini did not complete the formula batch")
+        finish = candidate["finishReason"]
+    except (AttributeError, KeyError, IndexError, TypeError):
+        raise OcrError("Gemini response did not contain a formula candidate") from None
+    if finish != "STOP":
+        raise IncompleteBatch(model, f"Gemini finish reason: {finish}")
+    try:
         result = "".join(part.get("text", "") for part in candidate["content"]["parts"] if not part.get("thought"))
         results = validated_results(json.loads(result), set(images))
+    except OcrError as exc:
+        raise IncompleteBatch(model, str(exc)) from None
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
-        raise OcrError("Gemini returned an unreadable formula batch") from None
-    return str(data.get("modelVersion") or MODEL), results
+        raise IncompleteBatch(model, "Gemini returned an unreadable formula batch") from None
+    return model, results
 
 
-def save_results(archive, pending, api_key, stats):
-    images = {f"eq{i:02}": png for i, png in enumerate(pending.values(), 1)}
-    model, results = transcribe(images, api_key)
-    for identifier, filename in zip(images, pending):
+def save_results(archive, entries, api_key, stats):
+    images = {f"eq{i:02}": png for i, (_, png) in enumerate(entries, 1)}
+    error = None
+    try:
+        model, results = transcribe(images, api_key)
+    except IncompleteBatch as exc:
+        stats["requests"] += 1
+        if len(entries) > 1:
+            middle = len(entries) // 2
+            save_results(archive, entries[:middle], api_key, stats)
+            save_results(archive, entries[middle:], api_key, stats)
+            return
+        model, results = exc.model, {"eq01": ("uncertain", "")}
+        error = str(exc)
+    else:
+        stats["requests"] += 1
+    for identifier, (filename, _) in zip(images, entries):
         kind, value = results[identifier]
         record = {"schema": 1, "kind": kind, "value": value, "source": "gemini", "model": model, "reviewed": False}
+        if error:
+            record["ocr_error"] = error
         atomic_write(formula_path(archive, filename), json_text(record))
         stats[kind] += 1
-    stats["requests"] += 1
-    pending.clear()
 
 
 def backfill(archive, api_key, limit, books=()):
     stats = Counter(requests=0, submitted=0, cached=0)
-    seen, pending = set(), {}
+    seen, pending = set(), []
     try:
         for filename in discover(archive, books):
             if filename in seen:
@@ -178,10 +207,11 @@ def backfill(archive, api_key, limit, books=()):
             if png is None:
                 stats["animated"] += 1
                 continue
-            pending[filename] = png
+            pending.append((filename, png))
             stats["submitted"] += 1
             if len(pending) == BATCH_SIZE or stats["submitted"] == limit:
                 save_results(archive, pending, api_key, stats)
+                pending.clear()
             if stats["submitted"] == limit:
                 break
         if pending:
