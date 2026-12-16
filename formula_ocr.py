@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -15,7 +16,8 @@ from PIL import Image, ImageOps
 
 from archive_core import atomic_write, json_text
 from formula_render import (
-    BOOK_CODE, NUMBERED_IMAGE, REVISION_KEY, figure_contexts, formula_path, image_markdown_path, render_archive,
+    BOOK_CODE, IMAGE_OR_TABLE, NUMBERED_IMAGE, REVISION_KEY, figure_contexts, formula_path, image_markdown_path,
+    render_archive, table_nesting,
 )
 from media_archive import verified_media
 
@@ -24,9 +26,14 @@ MODEL = "gemini-3.6-flash"
 ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
 BATCH_SIZE = 12
 KINDS = ("latex", "text", "image", "uncertain")
+HEADING = re.compile(r"^(#{2,6}) +(?:\d+(?:\.\d+)*[.)]?\s+)?(.+)$")
+DEFINITIONS = re.compile(
+    r"정의|용어|전문용어|(?:용어\s*(?:(?:와|및|[,·])\s*기호\s*)?|기호\s*)(?:(?:의|및)\s*)?정의"
+)
 PROMPT = (
     "For each image, return its id, kind, and value. Choose latex for a printed mathematical "
-    "expression, text for standalone printed text, image for a photo, drawing, diagram, plot "
+    "expression or standalone mathematical symbol, text for standalone printed text, "
+    "image for a photo, drawing, diagram, plot "
     "or table (including ones with labels), and uncertain if you cannot transcribe the image "
     "exactly. Use an empty value for image or uncertain. For latex return bare LaTeX without "
     "math delimiters, preserving every digit, operator, letter, subscript, superscript and "
@@ -70,13 +77,24 @@ def source_formula_changes(archive, formulas):
     return changes
 
 
-def numbered_images(markdown):
+def ocr_candidates(markdown):
     lines = markdown.splitlines()
     figures = figure_contexts(lines)
+    definition_level = 0
+    table_depth = 0
     for index, line in enumerate(lines):
-        image = NUMBERED_IMAGE.fullmatch(line.strip())
-        if image and index not in figures:
-            yield image["file"]
+        if not table_depth and (heading := HEADING.match(line)):
+            level = len(heading[1])
+            if DEFINITIONS.fullmatch(heading[2].strip()):
+                definition_level = level
+            elif level <= definition_level:
+                definition_level = 0
+        numbered = NUMBERED_IMAGE.fullmatch(line.strip())
+        for match in IMAGE_OR_TABLE.finditer(line):
+            if tag := match["table"]:
+                table_depth = table_nesting(table_depth, tag)
+            elif index not in figures and (numbered or table_depth or definition_level):
+                yield match["file"]
 
 
 def discover(archive, books):
@@ -85,7 +103,7 @@ def discover(archive, books):
              and (not books or path.parents[1].name in books))
     for path in sorted(paths, key=lambda path: (path.name, path.parents[1].name), reverse=True):
         source = image_markdown_path(path)
-        yield from numbered_images((source if source.is_file() else path).read_text(encoding="utf-8"))
+        yield from ocr_candidates((source if source.is_file() else path).read_text(encoding="utf-8"))
 
 
 def png_for_ocr(archive, filename):
@@ -227,7 +245,7 @@ def main():
     parser.add_argument("--limit", type=int, default=120, help="Stop after sending this many uncached images")
     parser.add_argument("--book", action="append", default=[], help="Restrict to a compact KCSC book code")
     parser.add_argument("--env-file", type=Path, help="Read a local Gemini key from this file")
-    parser.add_argument("--render-only", action="store_true", help="Update Markdown from saved LaTeX without calling Gemini")
+    parser.add_argument("--render-only", action="store_true", help="Update Markdown from saved OCR without calling Gemini")
     args = parser.parse_args()
     if (not args.render_only and args.limit < 1) or any(not BOOK_CODE.fullmatch(book) for book in args.book):
         parser.error("a positive limit and valid book codes are required")

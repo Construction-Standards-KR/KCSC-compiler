@@ -1,4 +1,4 @@
-"""Materialize stored LaTeX in archived Markdown, with original images as fallback."""
+"""Materialize stored image transcriptions in archived Markdown."""
 
 from html import escape
 import json
@@ -7,6 +7,7 @@ import re
 from archive_core import json_text, publish_files, sha
 from citation_parser import OBJECT, OBJECT_CAPTION
 from media_archive import NAME, REVISION_ASSET_PREFIX, latest_document
+from normalize import md_escape
 
 
 BOOK_CODE = re.compile(r"K(?:DS|CS)\d{6}")
@@ -37,32 +38,42 @@ def figure_contexts(lines):
             if any(is_figure_caption(line) for _, line in nonblank[max(position - 1, 0):position + 2])}
 
 
-def load_latex(path):
+def table_nesting(depth, tag):
+    return max(0, depth - 1) if tag.startswith("</") else depth + 1
+
+
+def load_transcription(path):
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         return None
-    if not isinstance(record, dict) or record.get("schema") != 1 or record.get("kind") != "latex":
+    if not isinstance(record, dict) or record.get("schema") != 1:
         return None
+    kind = record.get("kind")
     source = record.get("value")
-    if not isinstance(source, str) or len(source) > 8000 or any(ch in source for ch in ("$", "\x60", "\x00")):
+    if (kind not in ("latex", "text") or not isinstance(source, str) or len(source) > 8000
+            or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", source)):
         return None
-    latex = " ".join(line.strip() for line in source.splitlines()).strip()
-    if not latex or NON_MATH_COMMAND.search(latex) or re.search(r"(?<!\\)%", latex):
+    value = " ".join(line.strip() for line in source.splitlines()).strip()
+    if not value:
+        return None
+    if kind == "text":
+        return kind, value
+    if any(ch in value for ch in ("$", "\x60")) or NON_MATH_COMMAND.search(value) or re.search(r"(?<!\\)%", value):
         return None
     depth = 0
-    for token in re.findall(r"\\[{}\\]|[{}]", latex):
+    for token in re.findall(r"\\[{}\\]|[{}]", value):
         if token == "{":
             depth += 1
         elif token == "}":
             depth -= 1
             if depth < 0:
                 return None
-    return latex if depth == 0 else None
+    return (kind, value) if depth == 0 else None
 
 
-def render_markdown(markdown, latex_for):
-    if not any(latex_for(match["file"]) for match in IMAGE_OR_TABLE.finditer(markdown) if match["file"]):
+def render_markdown(markdown, transcription_for):
+    if not any(transcription_for(match["file"]) for match in IMAGE_OR_TABLE.finditer(markdown) if match["file"]):
         return markdown
     lines = markdown.splitlines(keepends=True)
     figures = figure_contexts(lines)
@@ -73,26 +84,32 @@ def render_markdown(markdown, latex_for):
         nonlocal table_depth
         tag = match["table"]
         if tag:
-            table_depth = max(0, table_depth - 1) if tag.startswith("</") else table_depth + 1
+            table_depth = table_nesting(table_depth, tag)
             return tag
         if keep_image:
             return match[0]
-        latex = latex_for(match["file"])
-        if not latex:
+        transcription = transcription_for(match["file"])
+        if not transcription:
             return match[0]
+        kind, value = transcription
+        if kind == "text":
+            if table_depth:
+                return escape(value, quote=False)
+            escaped = md_escape(value).replace("$", "&#36;")
+            return re.sub(r"^(\d*)([+.)-])(?=\s)", r"\1\\\2", escaped)
         if table_depth:
-            return f"<code>{escape(latex, quote=False)}</code>"
+            return f"<code>{escape(value, quote=False)}</code>"
         # GitHub's inline math with code delimiters preserves TeX underscores and backslashes.
-        return f"$`{latex}`$"
+        return f"$`{value}`$"
 
     for index, line in enumerate(lines):
         # A shared asset may still be used as a figure in this particular document.
         keep_image = index in figures
         numbered = NUMBERED_IMAGE.fullmatch(line.strip()) if not keep_image and table_depth == 0 else None
         if numbered:
-            latex = latex_for(numbered["file"])
-            if latex:
-                rendered.append(f"$$\n{latex} \\tag{{{numbered['number']}}}\n$$")
+            transcription = transcription_for(numbered["file"])
+            if transcription and transcription[0] == "latex":
+                rendered.append(f"$$\n{transcription[1]} \\tag{{{numbered['number']}}}\n$$")
                 if line.endswith("\n"):
                     rendered.append("\n")
                 continue
@@ -100,7 +117,7 @@ def render_markdown(markdown, latex_for):
     return "".join(rendered)
 
 
-def render_book(index_path, latex_for):
+def render_book(index_path, transcription_for):
     directory = index_path.parent
     data = json.loads(index_path.read_text(encoding="utf-8"))
     changes = {}
@@ -113,7 +130,8 @@ def render_book(index_path, latex_for):
         source_path = image_markdown_path(path)
         source_digest = entry.get("image_markdown_sha256")
         has_source = source_path.is_file()
-        if not source_digest and not has_source and "media" in entry and not any(map(latex_for, entry["media"])):
+        if (not source_digest and not has_source and "media" in entry
+                and not any(map(transcription_for, entry["media"]))):
             continue
         current = path.read_text(encoding="utf-8")
         if source_digest or has_source:
@@ -124,7 +142,7 @@ def render_book(index_path, latex_for):
         else:
             source = current
 
-        rendered = render_markdown(source, latex_for)
+        rendered = render_markdown(source, transcription_for)
         rendered_digest = sha(rendered)
         if sha(current) != entry["markdown_sha256"] and (not has_source or current != rendered):
             raise ValueError(f"Archived Markdown checksum mismatch: {path.name}")
@@ -153,10 +171,10 @@ def render_book(index_path, latex_for):
 
 
 def render_archive(archive, books=()):
-    records = {path.stem: latex for path in (archive / "formulas").glob("*.json")
-               if (latex := load_latex(path))}
+    records = {path.stem: result for path in (archive / "formulas").glob("*.json")
+               if (result := load_transcription(path))}
 
-    def latex_for(filename):
+    def transcription_for(filename):
         return records.get(filename.split(".", 1)[0])
 
     changes = {}
@@ -166,7 +184,7 @@ def render_archive(archive, books=()):
             book = index.parent.name
             if not BOOK_CODE.fullmatch(book) or (books and book not in books):
                 continue
-            book_changes, count = render_book(index, latex_for)
+            book_changes, count = render_book(index, transcription_for)
             changes.update(book_changes)
             editions += count
     return {"rendered_editions": editions, "rendered_files": publish_files(changes)}

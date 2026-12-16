@@ -20,7 +20,7 @@
 
 ## 수식 이미지 문자 변환
 
-원천의 `data-script`가 있으면 이미지 SHA-256에 연결해 보관합니다. 별도 Gemini OCR 단계는 본문에서 식 번호가 붙은 독립 이미지 중 그림 캡션이 없고 저장된 결과도 없는 이미지만 처리합니다. 식 번호나 판본이 달라도 같은 이미지의 기록은 재사용합니다. 판본 Markdown과 `latest.md`에는 저장된 LaTeX를 표시하고, LaTeX가 없으면 원본 이미지를 표시합니다. 번호가 붙은 식은 번호를 유지합니다. 원본 이미지가 들어 있는 본문은 `revisions/<판본>.source.md`에 보관합니다. HTML 표 안의 LaTeX는 복사할 수 있는 코드로 표시합니다.
+원천의 `data-script`가 있으면 이미지 SHA-256에 연결해 보관합니다. Gemini OCR 후보는 식 번호가 붙은 독립 이미지, 용어·기호 정의 절의 이미지, HTML 표 안의 이미지입니다. 그림 캡션이 붙었거나 저장된 결과가 있는 이미지는 건너뜁니다. 식 번호나 판본이 달라도 같은 이미지의 기록은 재사용합니다. 판본 Markdown과 `latest.md`에는 저장된 LaTeX와 일반 텍스트를 표시합니다. 변환 결과가 없으면 원본 이미지를 표시합니다. 번호가 붙은 식은 번호를 유지합니다. 원본 이미지가 들어 있는 본문은 `revisions/<판본>.source.md`에 보관합니다. HTML 표 안의 LaTeX는 복사할 수 있는 코드로 표시합니다.
 
 결과는 아카이브 `data/formulas/<이미지 SHA-256>.json`에 저장합니다. `latex`와 `text`는 검수 전 OCR 결과입니다. 모델이 그림으로 분류했거나 판독을 확신하지 못하면 `image` 또는 `uncertain`으로 기록하며 같은 이미지를 반복 호출하지 않습니다. 사람이 수정한 기록에는 `reviewed: true`를 표시할 수 있습니다.
 
@@ -30,7 +30,7 @@
 python -B formula_ocr.py --archive ../KCSC/data --book KDS314020 --limit 12 --env-file ../../.env
 ```
 
-기존 LaTeX만 본문에 반영하려면 위 명령의 `--limit 12 --env-file ../../.env` 대신 `--render-only`를 사용합니다.
+저장된 변환 결과만 본문에 반영하려면 위 명령의 `--limit 12 --env-file ../../.env` 대신 `--render-only`를 사용합니다.
 
 ## 로컬 변환
 

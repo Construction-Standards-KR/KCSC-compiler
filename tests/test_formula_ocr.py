@@ -11,7 +11,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from formula_ocr import OcrError, backfill, formula_path, source_formula_changes, validated_results
+from formula_ocr import OcrError, backfill, discover, formula_path, source_formula_changes, validated_results
 
 
 class FormulaOcrTests(unittest.TestCase):
@@ -70,6 +70,15 @@ class FormulaOcrTests(unittest.TestCase):
             self.assertEqual(backfill(self.archive, "key", 12)["cached"], 1)
             gemini.assert_called_once()
         self.assertEqual(json.loads(formula_path(self.archive, image).read_text())["value"], "")
+
+    def test_discovers_images_in_definition_subsections_and_tables(self):
+        definition, nested, unrelated, table, figure = (self.asset(width) for width in range(40, 45))
+        self.edition("2026-01-01-1", "### 1.4 용어의 정의", f"{self.img(definition)} : Term",
+                     "#### 1.4.1 용어 설명", f"Definition with {self.img(nested)}.",
+                     "### 1.5 참고자료", f"Body with {self.img(unrelated)}.",
+                     "<table>", f'<tr><td colspan="2">{self.img(table)}</td></tr>', "</table>",
+                     "### 1.6 기호의 정의", self.img(figure), "그림 1.6-1")
+        self.assertEqual(list(discover(self.archive, set())), [definition, nested, table])
 
     def test_source_formula_is_used_without_ocr_and_reviewed_record_is_preserved(self):
         filename = self.asset(40)

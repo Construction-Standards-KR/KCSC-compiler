@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from archive_core import atomic_write, json_text, sha
 from formula_ocr import discover
-from formula_render import formula_path, image_markdown_path, load_latex, render_archive, render_markdown
+from formula_render import formula_path, image_markdown_path, load_transcription, render_archive, render_markdown
 from media_archive import latest_document
 
 
@@ -46,7 +46,7 @@ class FormulaRenderingTests(unittest.TestCase):
             "Then see the illustration.", "", image, "", "\uadf8\ub9bc 4.2-1",
         ]
         markdown = "\n".join(lines)
-        rendered = render_markdown(markdown, {self.equation: latex}.get)
+        rendered = render_markdown(markdown, {self.equation: ("latex", latex)}.get)
         self.assertIn("$$\n" + latex + r" \tag{4.2-1}" + "\n$$", rendered)
         self.assertIn(f"Use {inline} in this calculation.", rendered)
         self.assertIn(f"<td><code>{latex.replace('<', '&lt;')}</code></td><td>{missing}</td>", rendered)
@@ -81,7 +81,7 @@ class FormulaRenderingTests(unittest.TestCase):
             self.assertEqual(revision.read_text(), source)
             self.assertEqual((book / "latest.md").read_text(), latest_document(source))
 
-    def test_invalid_or_non_latex_records_stay_as_images(self):
+    def test_invalid_or_uncertain_records_stay_as_images(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "formula.json"
             examples = (("uncertain", "x=1"), ("latex", r"\href{https://example.test}{x}"),
@@ -89,7 +89,21 @@ class FormulaRenderingTests(unittest.TestCase):
             for kind, value in examples:
                 with self.subTest(value=value):
                     atomic_write(path, json_text({"schema": 1, "kind": kind, "value": value}))
-                    self.assertIsNone(load_latex(path))
+                    self.assertIsNone(load_transcription(path))
+
+    def test_plain_text_in_definition_and_table_is_escaped_and_published(self):
+        image = self.image(self.equation)
+        markdown = f"### 1.4 용어의 정의\n\n{image}는 설명입니다.\n\n<table><tr><td>{image}</td></tr></table>"
+        with TemporaryDirectory() as folder:
+            archive = Path(folder)
+            _, revision = self.edition(archive, markdown)
+            atomic_write(formula_path(archive, self.equation),
+                         json_text({"schema": 1, "kind": "text", "value": "A_[값] < B"}))
+            self.assertEqual(render_archive(archive)["rendered_editions"], 1)
+            displayed = revision.read_text()
+            self.assertIn(r"A\_\[값\] &lt; B는 설명입니다.", displayed)
+            self.assertIn("<td>A_[값] &lt; B</td>", displayed)
+            self.assertEqual(image_markdown_path(revision).read_text(), markdown)
 
 
 if __name__ == "__main__":
