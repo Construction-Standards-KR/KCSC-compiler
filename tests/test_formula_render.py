@@ -81,6 +81,21 @@ class FormulaRenderingTests(unittest.TestCase):
             self.assertEqual(revision.read_text(), source)
             self.assertEqual((book / "latest.md").read_text(), latest_document(source))
 
+    def test_figure_caption_keeps_figure_but_allows_table_and_prose_to_use_cached_transcription(self):
+        image = self.image(self.equation)
+        table = f"<table><tr><td>{image}</td></tr></table>"
+        paragraph = f"본문의 {image} 기호."
+        caption = "그림 4.2-1"
+        records = {self.equation: ("latex", "x")}
+
+        markdown = "\n\n".join((image, caption, table))
+        rendered = render_markdown(markdown, records.get)
+        self.assertEqual(rendered, "\n\n".join((image, caption, "<table><tr><td><code>x</code></td></tr></table>")))
+
+        markdown = "\n\n".join((image, caption, paragraph))
+        rendered = render_markdown(markdown, records.get)
+        self.assertEqual(rendered, "\n\n".join((image, caption, "본문의 $`x`$ 기호.")))
+
     def test_invalid_or_uncertain_records_stay_as_images(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "formula.json"

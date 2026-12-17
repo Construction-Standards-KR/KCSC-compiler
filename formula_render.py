@@ -14,6 +14,7 @@ BOOK_CODE = re.compile(r"K(?:DS|CS)\d{6}")
 REVISION_KEY = re.compile(r"\d{4}-\d{2}-\d{2}-\d+")
 ARCHIVED_IMAGE = rf'<img src="{re.escape(REVISION_ASSET_PREFIX)}(?P<file>{NAME.pattern})"[^>]*>'
 NUMBERED_IMAGE = re.compile(rf"{ARCHIVED_IMAGE}\s*\((?P<number>{OBJECT})\)", re.I)
+IMAGE_LINE = re.compile(r"(?:<img\b[^>]*>\s*)+", re.I)
 IMAGE_OR_TABLE = re.compile(rf"(?P<table></?table\b[^>]*>)|{ARCHIVED_IMAGE}", re.I)
 NON_MATH_COMMAND = re.compile(r"\\(?:tag|label|ref|eqref|require|href|url|includegraphics|"
                               r"html\w*|class|cssId|style|def|gdef|edef|xdef|newcommand|renewcommand)\b")
@@ -33,9 +34,11 @@ def is_figure_caption(line):
 
 
 def figure_contexts(lines):
-    nonblank = [(index, line) for index, line in enumerate(lines) if line.strip()]
-    return {index for position, (index, _) in enumerate(nonblank)
-            if any(is_figure_caption(line) for _, line in nonblank[max(position - 1, 0):position + 2])}
+    nonblank = [(index, line.strip()) for index, line in enumerate(lines) if line.strip()]
+    captions = {position for position, (_, line) in enumerate(nonblank) if is_figure_caption(line)}
+    return {index for position, (index, line) in enumerate(nonblank)
+            if position in captions or ((position - 1 in captions or position + 1 in captions)
+                                       and (IMAGE_LINE.fullmatch(line) or NUMBERED_IMAGE.fullmatch(line)))}
 
 
 def table_nesting(depth, tag):

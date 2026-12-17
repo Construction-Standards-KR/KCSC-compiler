@@ -76,6 +76,7 @@ class FormulaOcrTests(unittest.TestCase):
         self.edition("2026-01-01-1", "### 1.4 용어의 정의", f"{self.img(definition)} : Term",
                      "#### 1.4.1 용어 설명", f"Definition with {self.img(nested)}.",
                      "### 1.5 참고자료", f"Body with {self.img(unrelated)}.",
+                     self.img(figure), "그림 1.5-1",
                      "<table>", f'<tr><td colspan="2">{self.img(table)}</td></tr>', "</table>",
                      "### 1.6 기호의 정의", self.img(figure), "그림 1.6-1")
         self.assertEqual(list(discover(self.archive, set())), [definition, nested, table])
