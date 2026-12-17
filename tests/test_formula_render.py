@@ -96,6 +96,14 @@ class FormulaRenderingTests(unittest.TestCase):
         rendered = render_markdown(markdown, records.get)
         self.assertEqual(rendered, "\n\n".join((image, caption, "본문의 $`x`$ 기호.")))
 
+        markdown = f"{image}\n\n{caption} {image}의 길이"
+        self.assertEqual(render_markdown(markdown, records.get), f"{image}\n\n{caption} $`x`$의 길이")
+
+        markdown = f"{image} (4.2-1)\n\n{caption}\n\n{image} (4.2-2)"
+        rendered = render_markdown(markdown, records.get)
+        self.assertIn(f"{image} (4.2-1)", rendered)
+        self.assertIn(r"x \tag{4.2-2}", rendered)
+
     def test_invalid_or_uncertain_records_stay_as_images(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "formula.json"

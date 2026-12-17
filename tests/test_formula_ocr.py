@@ -37,26 +37,28 @@ class FormulaOcrTests(unittest.TestCase):
     def edition(self, key, *lines):
         (self.revisions / f"{key}.md").write_text("\n\n".join(lines), encoding="utf-8")
 
-    def test_reuse_across_revisions_and_exclude_figures_and_inline_images(self):
+    def test_reuse_across_revisions_and_include_inline_images_but_exclude_figures(self):
         formula, figure, inline, revised = (self.asset(width) for width in range(40, 44))
         self.edition("2026-01-01-1", f"{self.img(formula)} (4.2-1)",
                      f"{self.img(formula)} (4.2-2)", f"{self.img(figure)} (4.2-3)",
                      "\uadf8\ub9bc 4.2-3", f"Text with {self.img(inline)}")
-        result = {"eq01": ("latex", "a = b")}
-        with patch("formula_ocr.transcribe", return_value=("test-model", result)) as gemini:
+        with patch("formula_ocr.transcribe", side_effect=[
+            ("test-model", {"eq01": ("latex", "a = b"), "eq02": ("latex", "x")}),
+            ("test-model", {"eq01": ("latex", "c = d")}),
+        ]) as gemini:
             first = backfill(self.archive, "test-key", 12)
-            self.assertEqual(first["submitted"], 1)
+            self.assertEqual(first["submitted"], 2)
             self.assertEqual(gemini.call_count, 1)
             self.edition("2026-02-01-2", f"{self.img(formula)} (5.1-1)", f"{self.img(revised)} (4.2-1)")
             second = backfill(self.archive, "test-key", 12)
-            self.assertEqual((second["submitted"], second["cached"]), (1, 1))
+            self.assertEqual((second["submitted"], second["cached"]), (1, 2))
             self.assertEqual(gemini.call_count, 2)
             self.assertNotEqual(gemini.call_args_list[0].args[0], gemini.call_args_list[1].args[0])
             third = backfill(self.archive, "test-key", 12)
-            self.assertEqual((third["submitted"], third["cached"]), (0, 2))
+            self.assertEqual((third["submitted"], third["cached"]), (0, 3))
             self.assertEqual(gemini.call_count, 2)
         self.assertFalse(formula_path(self.archive, figure).exists())
-        self.assertFalse(formula_path(self.archive, inline).exists())
+        self.assertTrue(formula_path(self.archive, inline).is_file())
         data = json.loads(formula_path(self.archive, formula).read_text())
         self.assertEqual((data["kind"], data["value"], data["reviewed"]), ("latex", "a = b", False))
 
@@ -71,15 +73,17 @@ class FormulaOcrTests(unittest.TestCase):
             gemini.assert_called_once()
         self.assertEqual(json.loads(formula_path(self.archive, image).read_text())["value"], "")
 
-    def test_discovers_images_in_definition_subsections_and_tables(self):
-        definition, nested, unrelated, table, figure = (self.asset(width) for width in range(40, 45))
+    def test_discovers_images_in_prose_tables_standalone_equations_and_captions(self):
+        definition, nested, inline, table, figure, standalone, caption = (
+            self.asset(width) for width in range(40, 47)
+        )
         self.edition("2026-01-01-1", "### 1.4 용어의 정의", f"{self.img(definition)} : Term",
                      "#### 1.4.1 용어 설명", f"Definition with {self.img(nested)}.",
-                     "### 1.5 참고자료", f"Body with {self.img(unrelated)}.",
-                     self.img(figure), "그림 1.5-1",
+                     "### 1.5 참고자료", f"Body with {self.img(inline)}.", self.img(standalone), "식 설명",
+                     self.img(figure), f"그림 1.5-1 {self.img(caption)}의 길이",
                      "<table>", f'<tr><td colspan="2">{self.img(table)}</td></tr>', "</table>",
                      "### 1.6 기호의 정의", self.img(figure), "그림 1.6-1")
-        self.assertEqual(list(discover(self.archive, set())), [definition, nested, table])
+        self.assertEqual(list(discover(self.archive, set())), [definition, nested, inline, standalone, caption, table])
 
     def test_source_formula_is_used_without_ocr_and_reviewed_record_is_preserved(self):
         filename = self.asset(40)

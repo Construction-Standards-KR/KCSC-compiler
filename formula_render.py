@@ -5,7 +5,7 @@ import json
 import re
 
 from archive_core import json_text, publish_files, sha
-from citation_parser import OBJECT, OBJECT_CAPTION
+from citation_parser import OBJECT, OBJECT_CAPTION, object_number
 from media_archive import NAME, REVISION_ASSET_PREFIX, latest_document
 from normalize import md_escape
 
@@ -28,17 +28,25 @@ def image_markdown_path(path):
     return path.with_suffix(".source.md")
 
 
-def is_figure_caption(line):
+def figure_number(line):
     caption = OBJECT_CAPTION.match(line.strip())
-    return caption is not None and caption[1] == "\uadf8\ub9bc"
+    if caption is not None and caption[1] == "그림":
+        return object_number(caption[2])
+    return None
 
 
 def figure_contexts(lines):
     nonblank = [(index, line.strip()) for index, line in enumerate(lines) if line.strip()]
-    captions = {position for position, (_, line) in enumerate(nonblank) if is_figure_caption(line)}
-    return {index for position, (index, line) in enumerate(nonblank)
-            if position in captions or ((position - 1 in captions or position + 1 in captions)
-                                       and (IMAGE_LINE.fullmatch(line) or NUMBERED_IMAGE.fullmatch(line)))}
+    captions = {position: number for position, (_, line) in enumerate(nonblank) if (number := figure_number(line))}
+    # The caption can itself contain an inline symbol image.
+    protected = set()
+    for position, (index, line) in enumerate(nonblank):
+        before, after = captions.get(position - 1), captions.get(position + 1)
+        if before or after:
+            numbered = NUMBERED_IMAGE.fullmatch(line)
+            if IMAGE_LINE.fullmatch(line) or (numbered and object_number(numbered["number"]) in (before, after)):
+                protected.add(index)
+    return protected
 
 
 def table_nesting(depth, tag):

@@ -16,8 +16,7 @@ from PIL import Image, ImageOps
 
 from archive_core import atomic_write, json_text
 from formula_render import (
-    BOOK_CODE, IMAGE_OR_TABLE, NUMBERED_IMAGE, REVISION_KEY, figure_contexts, formula_path, image_markdown_path,
-    render_archive, table_nesting,
+    ARCHIVED_IMAGE, BOOK_CODE, REVISION_KEY, figure_contexts, formula_path, image_markdown_path, render_archive,
 )
 from media_archive import verified_media
 
@@ -26,10 +25,7 @@ MODEL = "gemini-3.6-flash"
 ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
 BATCH_SIZE = 12
 KINDS = ("latex", "text", "image", "uncertain")
-HEADING = re.compile(r"^(#{2,6}) +(?:\d+(?:\.\d+)*[.)]?\s+)?(.+)$")
-DEFINITIONS = re.compile(
-    r"정의|용어|전문용어|(?:용어\s*(?:(?:와|및|[,·])\s*기호\s*)?|기호\s*)(?:(?:의|및)\s*)?정의"
-)
+IMAGE = re.compile(ARCHIVED_IMAGE, re.I)
 PROMPT = (
     "For each image, return its id, kind, and value. Choose latex for a printed mathematical "
     "expression or standalone mathematical symbol, text for standalone printed text, "
@@ -80,21 +76,9 @@ def source_formula_changes(archive, formulas):
 def ocr_candidates(markdown):
     lines = markdown.splitlines()
     figures = figure_contexts(lines)
-    definition_level = 0
-    table_depth = 0
     for index, line in enumerate(lines):
-        if not table_depth and (heading := HEADING.match(line)):
-            level = len(heading[1])
-            if DEFINITIONS.fullmatch(heading[2].strip()):
-                definition_level = level
-            elif level <= definition_level:
-                definition_level = 0
-        numbered = NUMBERED_IMAGE.fullmatch(line.strip())
-        for match in IMAGE_OR_TABLE.finditer(line):
-            if tag := match["table"]:
-                table_depth = table_nesting(table_depth, tag)
-            elif index not in figures and (numbered or table_depth or definition_level):
-                yield match["file"]
+        if index not in figures:
+            yield from (match["file"] for match in IMAGE.finditer(line))
 
 
 def discover(archive, books):
