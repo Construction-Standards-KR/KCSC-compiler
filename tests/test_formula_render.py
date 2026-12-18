@@ -81,6 +81,19 @@ class FormulaRenderingTests(unittest.TestCase):
             self.assertEqual(revision.read_text(), source)
             self.assertEqual((book / "latest.md").read_text(), latest_document(source))
 
+    def test_numbered_equation_layout_table_is_promoted_without_changing_data_tables(self):
+        image = self.image(self.equation)
+        table = f"<table>\n<tbody><tr><td>\n{image}</td>\n<td>(4.9.3.3-1)</td></tr></tbody>\n</table>"
+        captioned = table.replace("<table>", "<table><caption>Results</caption>")
+        nested = f"<table><tr><td>\n{table}\n</td></tr></table>"
+        markdown = "\n\n".join((table, captioned, nested, table.replace(self.equation, self.missing)))
+        value = r"\frac{a_i}{b}"
+        rendered = render_markdown(markdown, {self.equation: ("latex", value)}.get)
+        self.assertTrue(rendered.startswith("$$\n" + value + r" \tag{4.9.3.3-1}" + "\n$$\n\n"))
+        for data_table in (captioned, nested):
+            self.assertIn(data_table.replace(image, f"<code>{value}</code>"), rendered)
+        self.assertTrue(rendered.endswith(table.replace(self.equation, self.missing)))
+
     def test_figure_caption_keeps_figure_but_allows_table_and_prose_to_use_cached_transcription(self):
         image = self.image(self.equation)
         table = f"<table><tr><td>{image}</td></tr></table>"

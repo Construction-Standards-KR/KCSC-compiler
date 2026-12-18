@@ -14,6 +14,11 @@ BOOK_CODE = re.compile(r"K(?:DS|CS)\d{6}")
 REVISION_KEY = re.compile(r"\d{4}-\d{2}-\d{2}-\d+")
 ARCHIVED_IMAGE = rf'<img src="{re.escape(REVISION_ASSET_PREFIX)}(?P<file>{NAME.pattern})"[^>]*>'
 NUMBERED_IMAGE = re.compile(rf"{ARCHIVED_IMAGE}\s*\((?P<number>{OBJECT})\)", re.I)
+NUMBERED_EQUATION_TABLE = re.compile(
+    rf"^<table>\s*(?P<body><tbody>\s*)?<tr>\s*<td>\s*{ARCHIVED_IMAGE}\s*</td>"
+    rf"\s*<td>\s*\((?P<number>{OBJECT})\)\s*</td>\s*</tr>\s*(?(body)</tbody>\s*)</table>[^\S\n]*$",
+    re.I | re.M,
+)
 IMAGE_LINE = re.compile(r"(?:<img\b[^>]*>\s*)+", re.I)
 IMAGE_OR_TABLE = re.compile(rf"(?P<table></?table\b[^>]*>)|{ARCHIVED_IMAGE}", re.I)
 NON_MATH_COMMAND = re.compile(r"\\(?:tag|label|ref|eqref|require|href|url|includegraphics|"
@@ -88,6 +93,7 @@ def render_markdown(markdown, transcription_for):
         return markdown
     lines = markdown.splitlines(keepends=True)
     figures = figure_contexts(lines)
+    equation_tables = {match.start(): match for match in NUMBERED_EQUATION_TABLE.finditer(markdown)}
     table_depth = 0
     rendered = []
 
@@ -113,15 +119,28 @@ def render_markdown(markdown, transcription_for):
         # GitHub's inline math with code delimiters preserves TeX underscores and backslashes.
         return f"$`{value}`$"
 
+    offset = 0
+    skip_until = 0
     for index, line in enumerate(lines):
+        line_start = offset
+        offset += len(line)
+        if line_start < skip_until:
+            continue
         # A shared asset may still be used as a figure in this particular document.
         keep_image = index in figures
-        numbered = NUMBERED_IMAGE.fullmatch(line.strip()) if not keep_image and table_depth == 0 else None
+        table = equation_tables.get(line_start) if table_depth == 0 else None
+        numbered = None
+        if not keep_image and table_depth == 0:
+            numbered = table or NUMBERED_IMAGE.fullmatch(line.strip())
         if numbered:
             transcription = transcription_for(numbered["file"])
             if transcription and transcription[0] == "latex":
                 rendered.append(f"$$\n{transcription[1]} \\tag{{{numbered['number']}}}\n$$")
-                if line.endswith("\n"):
+                if table:
+                    skip_until = table.end()
+                    if markdown[skip_until:skip_until + 1] == "\n":
+                        rendered.append("\n")
+                elif line.endswith("\n"):
                     rendered.append("\n")
                 continue
         rendered.append(IMAGE_OR_TABLE.sub(inline, line))
