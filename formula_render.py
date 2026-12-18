@@ -1,6 +1,7 @@
 """Materialize stored image transcriptions in archived Markdown."""
 
-from html import escape
+from collections import Counter
+from html import escape, unescape
 import json
 import re
 
@@ -23,6 +24,12 @@ IMAGE_LINE = re.compile(r"(?:<img\b[^>]*>\s*)+", re.I)
 IMAGE_OR_TABLE = re.compile(rf"(?P<table></?table\b[^>]*>)|{ARCHIVED_IMAGE}", re.I)
 NON_MATH_COMMAND = re.compile(r"\\(?:tag|label|ref|eqref|require|href|url|includegraphics|"
                               r"html\w*|class|cssId|style|def|gdef|edef|xdef|newcommand|renewcommand)\b")
+TABLE_MATH_TAG = "<code data-kcsc-latex>"
+TABLE_MATH = re.compile(r"<code data-kcsc-latex>([^<>]+)</code>")
+TABLE_BOUNDARY = re.compile(r"(</?(?:table|thead|tbody|tfoot|tr|td|th|caption)\b[^>]*>)", re.I)
+CELL_PARTS = re.compile(r"<code data-kcsc-latex>[^<>]+</code>|<img\b[^>]*>|<br\s*/?>", re.I)
+CELL_PUNCTUATION = str.maketrans({char: f"&#{ord(char)};" for char in "\\`*_[]#|~$!+=.-"})
+BARE_LINE_BREAK = re.compile(r"\\\\(?:\s|\[|$)")
 
 
 def formula_path(archive, filename):
@@ -58,13 +65,7 @@ def table_nesting(depth, tag):
     return max(0, depth - 1) if tag.startswith("</") else depth + 1
 
 
-def load_transcription(path):
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        return None
-    if not isinstance(record, dict) or record.get("schema") != 1:
-        return None
+def transcription(record):
     kind = record.get("kind")
     source = record.get("value")
     if (kind not in ("latex", "text") or not isinstance(source, str) or len(source) > 8000
@@ -86,6 +87,53 @@ def load_transcription(path):
             if depth < 0:
                 return None
     return (kind, value) if depth == 0 else None
+
+
+def load_transcription(path):
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("schema") != 1:
+        return None
+    return transcription(record)
+
+
+def inline_math(value):
+    return f"$`{value}`$"
+
+
+def cell_text(text):
+    collapsed = re.sub(r"[ \t\r\n\f]+", " ", text)
+    return escape(unescape(collapsed), quote=False).translate(CELL_PUNCTUATION)
+
+
+def table_math_content(body):
+    if TABLE_MATH_TAG not in body:
+        return body
+    parts = []
+    cursor = 0
+    for token in CELL_PARTS.finditer(body):
+        text = body[cursor:token.start()]
+        if "<" in text or ">" in text:
+            return body
+        parts.append(cell_text(text))
+        formula = TABLE_MATH.fullmatch(token[0])
+        if formula:
+            value = unescape(formula[1])
+            if BARE_LINE_BREAK.search(value) and r"\begin{" not in value:
+                value = r"\begin{gathered}" + value + r"\end{gathered}"
+            parts.append(inline_math(value))
+        else:
+            parts.append(token[0])
+        cursor = token.end()
+    text = body[cursor:]
+    if "<" in text or ">" in text:
+        return body
+    parts.append(cell_text(text))
+    content = "".join(parts).strip(" ")
+    # A blank line starts a Markdown paragraph inside the HTML cell.
+    return f"\n\n{content}\n\n"
 
 
 def render_markdown(markdown, transcription_for):
@@ -115,9 +163,9 @@ def render_markdown(markdown, transcription_for):
             escaped = md_escape(value).replace("$", "&#36;")
             return re.sub(r"^(\d*)([+.)-])(?=\s)", r"\1\\\2", escaped)
         if table_depth:
-            return f"<code>{escape(value, quote=False)}</code>"
+            return f"{TABLE_MATH_TAG}{escape(value, quote=False)}</code>"
         # GitHub's inline math with code delimiters preserves TeX underscores and backslashes.
-        return f"$`{value}`$"
+        return inline_math(value)
 
     offset = 0
     skip_until = 0
@@ -144,10 +192,38 @@ def render_markdown(markdown, transcription_for):
                     rendered.append("\n")
                 continue
         rendered.append(IMAGE_OR_TABLE.sub(inline, line))
-    return "".join(rendered)
+    result = "".join(rendered)
+    if TABLE_MATH_TAG in result:
+        parts = TABLE_BOUNDARY.split(result)
+        parts[::2] = map(table_math_content, parts[::2])
+        result = "".join(parts).replace(TABLE_MATH_TAG, "<code>")
+    return result
 
 
-def render_book(index_path, transcription_for):
+def load_edition_overrides(archive):
+    path = archive / "formulas" / "overrides.json"
+    if not path.is_file():
+        return {}
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document["schema"] != 1:
+        raise ValueError(f"Unknown formula override schema: {path}")
+    editions = {}
+    for edition, records in document["editions"].items():
+        book, key = edition.split("/")
+        if not BOOK_CODE.fullmatch(book) or not REVISION_KEY.fullmatch(key):
+            raise ValueError(f"Invalid formula override edition: {edition}")
+        overrides = {}
+        for digest, record in records.items():
+            result = ("omit", "") if record.get("kind") == "omit" else transcription(record)
+            count = record.get("expected_occurrences", 1)
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or not result or type(count) is not int or count < 1:
+                raise ValueError(f"Invalid formula override in {edition}: {digest}")
+            overrides[digest] = (result, count)
+        editions[edition] = overrides
+    return editions
+
+
+def render_book(index_path, records, edition_overrides):
     directory = index_path.parent
     data = json.loads(index_path.read_text(encoding="utf-8"))
     changes = {}
@@ -156,11 +232,19 @@ def render_book(index_path, transcription_for):
         key = entry["key"]
         if not REVISION_KEY.fullmatch(key):
             raise ValueError(f"Invalid archived revision key: {directory.name}")
+        overrides = edition_overrides.get(f"{directory.name}/{key}", {})
+
+        def transcription_for(filename):
+            digest = filename.split(".", 1)[0]
+            if digest in overrides:
+                return overrides[digest][0]
+            return records.get(digest)
+
         path = directory / "revisions" / f"{key}.md"
         source_path = image_markdown_path(path)
         source_digest = entry.get("image_markdown_sha256")
         has_source = source_path.is_file()
-        if (not source_digest and not has_source and "media" in entry
+        if (not overrides and not source_digest and not has_source and "media" in entry
                 and not any(map(transcription_for, entry["media"]))):
             continue
         current = path.read_text(encoding="utf-8")
@@ -172,7 +256,20 @@ def render_book(index_path, transcription_for):
         else:
             source = current
 
-        rendered = render_markdown(source, transcription_for)
+        display_source = source
+        if overrides:
+            assets = Counter(match["file"].split(".", 1)[0]
+                             for match in IMAGE_OR_TABLE.finditer(source) if match["file"])
+            if any(assets[digest] != count for digest, (_, count) in overrides.items()):
+                raise ValueError(f"Formula override occurrence count mismatch in {directory.name}/{key}")
+            omitted = {digest for digest, ((kind, _), _) in overrides.items() if kind == "omit"}
+            if omitted:
+                display_source = IMAGE_OR_TABLE.sub(
+                    lambda match: "" if match["file"] and match["file"].split(".", 1)[0] in omitted else match[0],
+                    source,
+                )
+
+        rendered = render_markdown(display_source, transcription_for)
         rendered_digest = sha(rendered)
         if sha(current) != entry["markdown_sha256"] and (not has_source or current != rendered):
             raise ValueError(f"Archived Markdown checksum mismatch: {path.name}")
@@ -204,9 +301,7 @@ def render_archive(archive, books=()):
     records = {path.stem: result for path in (archive / "formulas").glob("*.json")
                if (result := load_transcription(path))}
 
-    def transcription_for(filename):
-        return records.get(filename.split(".", 1)[0])
-
+    edition_overrides = load_edition_overrides(archive)
     changes = {}
     editions = 0
     for prefix in ("KDS", "KCS"):
@@ -214,7 +309,7 @@ def render_archive(archive, books=()):
             book = index.parent.name
             if not BOOK_CODE.fullmatch(book) or (books and book not in books):
                 continue
-            book_changes, count = render_book(index, transcription_for)
+            book_changes, count = render_book(index, records, edition_overrides)
             changes.update(book_changes)
             editions += count
     return {"rendered_editions": editions, "rendered_files": publish_files(changes)}

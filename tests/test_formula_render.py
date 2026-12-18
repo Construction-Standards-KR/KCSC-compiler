@@ -49,7 +49,7 @@ class FormulaRenderingTests(unittest.TestCase):
         rendered = render_markdown(markdown, {self.equation: ("latex", latex)}.get)
         self.assertIn("$$\n" + latex + r" \tag{4.2-1}" + "\n$$", rendered)
         self.assertIn(f"Use {inline} in this calculation.", rendered)
-        self.assertIn(f"<td><code>{latex.replace('<', '&lt;')}</code></td><td>{missing}</td>", rendered)
+        self.assertIn(f"<td>\n\n{inline}\n\n</td><td>{missing}</td>", rendered)
         self.assertIn(f"{missing} (4.2-2)", rendered)
         self.assertIn(f"{image}\n\n\uadf8\ub9bc 4.2-1", rendered)
 
@@ -90,8 +90,9 @@ class FormulaRenderingTests(unittest.TestCase):
         value = r"\frac{a_i}{b}"
         rendered = render_markdown(markdown, {self.equation: ("latex", value)}.get)
         self.assertTrue(rendered.startswith("$$\n" + value + r" \tag{4.9.3.3-1}" + "\n$$\n\n"))
-        for data_table in (captioned, nested):
-            self.assertIn(data_table.replace(image, f"<code>{value}</code>"), rendered)
+        updated = table.replace(f"<td>\n{image}</td>", f"<td>\n\n$`{value}`$\n\n</td>")
+        self.assertIn(updated.replace("<table>", "<table><caption>Results</caption>"), rendered)
+        self.assertIn(nested.replace(table, updated), rendered)
         self.assertTrue(rendered.endswith(table.replace(self.equation, self.missing)))
 
     def test_figure_caption_keeps_figure_but_allows_table_and_prose_to_use_cached_transcription(self):
@@ -103,7 +104,7 @@ class FormulaRenderingTests(unittest.TestCase):
 
         markdown = "\n\n".join((image, caption, table))
         rendered = render_markdown(markdown, records.get)
-        self.assertEqual(rendered, "\n\n".join((image, caption, "<table><tr><td><code>x</code></td></tr></table>")))
+        self.assertEqual(rendered, "\n\n".join((image, caption, "<table><tr><td>\n\n$`x`$\n\n</td></tr></table>")))
 
         markdown = "\n\n".join((image, caption, paragraph))
         rendered = render_markdown(markdown, records.get)
@@ -140,6 +141,42 @@ class FormulaRenderingTests(unittest.TestCase):
             self.assertIn(r"A\_\[값\] &lt; B는 설명입니다.", displayed)
             self.assertIn("<td>A_[값] &lt; B</td>", displayed)
             self.assertEqual(image_markdown_path(revision).read_text(), markdown)
+
+    def test_table_math_preserves_caption_spans_text_and_images(self):
+        image = self.image(self.equation)
+        other = self.image(self.missing)
+        source = (f'<table><caption>표 1: {image}</caption><tr><th rowspan="2">구분</th>'
+                  f'<td>A_[1] &amp; 길이 {image}<br>{other}</td></tr>'
+                  '<tr><td>10</td></tr></table>')
+        value = r"\frac{x}{y}<2"
+        rendered = render_markdown(source, {self.equation: ("latex", value)}.get)
+        self.assertIn(f"<caption>\n\n표 1: $`{value}`$\n\n</caption>", rendered)
+        self.assertIn('<th rowspan="2">구분</th>', rendered)
+        self.assertIn(f"<td>\n\nA&#95;&#91;1&#93; &amp; 길이 $`{value}`$<br>{other}\n\n</td>", rendered)
+        self.assertIn("<tr><td>10</td></tr>", rendered)
+
+    def test_table_math_works_on_both_sides_of_a_nested_table(self):
+        image = self.image(self.equation)
+        nested = "<table><tr><td>원본 셀</td></tr></table>"
+        source = f"<table><tr><td>앞 {image}{nested}뒤 {image}</td></tr></table>"
+        rendered = render_markdown(source, {self.equation: ("latex", "x")}.get)
+        self.assertEqual(rendered, f"<table><tr><td>\n\n앞 $`x`$\n\n{nested}\n\n뒤 $`x`$\n\n</td></tr></table>")
+
+    def test_shared_blank_image_override_is_limited_to_its_edition(self):
+        source = f"<table><tr><td>b{self.image(self.equation)}</td></tr></table>"
+        digest = self.equation.split(".")[0]
+        with TemporaryDirectory() as folder:
+            archive = Path(folder)
+            _, revision = self.edition(archive, source)
+            sidecar = archive / "formulas" / "overrides.json"
+            atomic_write(sidecar, json_text({"schema": 1, "editions": {
+                "KDS314020/" + self.key: {digest: {"kind": "omit"}},
+                "KDS341000/" + self.key: {digest: {"kind": "latex", "value": r"\beta"}},
+            }}))
+            self.assertEqual(render_archive(archive)["rendered_editions"], 1)
+            self.assertEqual(revision.read_text(), "<table><tr><td>b</td></tr></table>")
+            self.assertEqual(image_markdown_path(revision).read_text(), source)
+            self.assertEqual(render_archive(archive)["rendered_editions"], 0)
 
 
 if __name__ == "__main__":
