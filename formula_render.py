@@ -7,13 +7,15 @@ import re
 
 from archive_core import json_text, publish_files, sha
 from citation_parser import OBJECT, OBJECT_CAPTION, object_number
-from media_archive import NAME, REVISION_ASSET_PREFIX, latest_document
+from media_archive import NAME, REVISION_ASSET_PREFIX, latest_document, verified_media
 from normalize import md_escape
 
 
 BOOK_CODE = re.compile(r"K(?:DS|CS)\d{6}")
 REVISION_KEY = re.compile(r"\d{4}-\d{2}-\d{2}-\d+")
 ARCHIVED_IMAGE = rf'<img src="{re.escape(REVISION_ASSET_PREFIX)}(?P<file>{NAME.pattern})"[^>]*>'
+SOURCE_IMAGE = re.compile(ARCHIVED_IMAGE, re.I)
+IMAGE_GROUP = re.compile(rf"(?:{ARCHIVED_IMAGE}[ \t]*)+", re.I)
 NUMBERED_IMAGE = re.compile(rf"{ARCHIVED_IMAGE}\s*\((?P<number>{OBJECT})\)", re.I)
 NUMBERED_EQUATION_TABLE = re.compile(
     rf"^<table>\s*(?P<body><tbody>\s*)?<tr>\s*<td>\s*{ARCHIVED_IMAGE}\s*</td>"
@@ -200,18 +202,22 @@ def render_markdown(markdown, transcription_for):
     return result
 
 
+def validate_edition_key(edition):
+    book, key = edition.split("/")
+    if not BOOK_CODE.fullmatch(book) or not REVISION_KEY.fullmatch(key):
+        raise ValueError(f"Invalid formula override edition: {edition}")
+
+
 def load_edition_overrides(archive):
     path = archive / "formulas" / "overrides.json"
     if not path.is_file():
-        return {}
+        return {}, {}
     document = json.loads(path.read_text(encoding="utf-8"))
     if document["schema"] != 1:
         raise ValueError(f"Unknown formula override schema: {path}")
     editions = {}
     for edition, records in document["editions"].items():
-        book, key = edition.split("/")
-        if not BOOK_CODE.fullmatch(book) or not REVISION_KEY.fullmatch(key):
-            raise ValueError(f"Invalid formula override edition: {edition}")
+        validate_edition_key(edition)
         overrides = {}
         for digest, record in records.items():
             result = ("omit", "") if record.get("kind") == "omit" else transcription(record)
@@ -220,10 +226,56 @@ def load_edition_overrides(archive):
                 raise ValueError(f"Invalid formula override in {edition}: {digest}")
             overrides[digest] = (result, count)
         editions[edition] = overrides
-    return editions
+    image_editions = {}
+    for edition, groups in document.get("image_groups", {}).items():
+        validate_edition_key(edition)
+        replacements = {}
+        for group in groups:
+            images = tuple(group["originals"])
+            asset = group["asset"]
+            width = group["width"]
+            alt = group["alt"]
+            note = group.get("note", "")
+            if (not images or images in replacements or not all(NAME.fullmatch(image) for image in images)
+                    or type(width) is not int or width < 1 or not isinstance(alt, str) or not alt.strip()
+                    or not isinstance(note, str) or "\n" in note):
+                raise ValueError(f"Invalid image group override in {edition}")
+            verified_media(archive / "assets" / asset, asset)
+            image = f'<img src="{REVISION_ASSET_PREFIX}{asset}" width="{width}" alt="{escape(alt, quote=True)}">'
+            replacements[images] = (image, note)
+        image_editions[edition] = replacements
+    return editions, image_editions
 
 
-def render_book(index_path, records, edition_overrides):
+def render_image_groups(source, replacements, edition):
+    if not replacements:
+        return source
+    seen = Counter()
+
+    def replace(match):
+        originals = tuple(image["file"] for image in SOURCE_IMAGE.finditer(match[0]))
+        correction = replacements.get(originals)
+        if not correction:
+            return match[0]
+        seen[originals] += 1
+        image, note = correction
+        if note:
+            start = source.rfind("\n", 0, match.start()) + 1
+            end = source.find("\n", match.end())
+            tail = source[match.end():end if end != -1 else len(source)]
+            if source[start:match.start()].strip() or tail.strip():
+                raise ValueError(f"An image note requires a standalone image group in {edition}")
+            image += "\n\n" + md_escape(note).replace("$", "&#36;")
+        trailing = match[0][len(match[0].rstrip(" \t")):]
+        return image + trailing
+
+    result = IMAGE_GROUP.sub(replace, source)
+    if any(seen[group] != 1 for group in replacements):
+        raise ValueError(f"Image group override must match exactly once in {edition}")
+    return result
+
+
+def render_book(index_path, records, edition_overrides, image_overrides):
     directory = index_path.parent
     data = json.loads(index_path.read_text(encoding="utf-8"))
     changes = {}
@@ -232,7 +284,9 @@ def render_book(index_path, records, edition_overrides):
         key = entry["key"]
         if not REVISION_KEY.fullmatch(key):
             raise ValueError(f"Invalid archived revision key: {directory.name}")
-        overrides = edition_overrides.get(f"{directory.name}/{key}", {})
+        edition = f"{directory.name}/{key}"
+        overrides = edition_overrides.get(edition, {})
+        image_groups = image_overrides.get(edition, {})
 
         def transcription_for(filename):
             digest = filename.split(".", 1)[0]
@@ -244,7 +298,7 @@ def render_book(index_path, records, edition_overrides):
         source_path = image_markdown_path(path)
         source_digest = entry.get("image_markdown_sha256")
         has_source = source_path.is_file()
-        if (not overrides and not source_digest and not has_source and "media" in entry
+        if (not overrides and not image_groups and not source_digest and not has_source and "media" in entry
                 and not any(map(transcription_for, entry["media"]))):
             continue
         current = path.read_text(encoding="utf-8")
@@ -256,17 +310,17 @@ def render_book(index_path, records, edition_overrides):
         else:
             source = current
 
-        display_source = source
+        display_source = render_image_groups(source, image_groups, edition)
         if overrides:
             assets = Counter(match["file"].split(".", 1)[0]
-                             for match in IMAGE_OR_TABLE.finditer(source) if match["file"])
+                             for match in IMAGE_OR_TABLE.finditer(display_source) if match["file"])
             if any(assets[digest] != count for digest, (_, count) in overrides.items()):
                 raise ValueError(f"Formula override occurrence count mismatch in {directory.name}/{key}")
             omitted = {digest for digest, ((kind, _), _) in overrides.items() if kind == "omit"}
             if omitted:
                 display_source = IMAGE_OR_TABLE.sub(
                     lambda match: "" if match["file"] and match["file"].split(".", 1)[0] in omitted else match[0],
-                    source,
+                    display_source,
                 )
 
         rendered = render_markdown(display_source, transcription_for)
@@ -301,7 +355,7 @@ def render_archive(archive, books=()):
     records = {path.stem: result for path in (archive / "formulas").glob("*.json")
                if (result := load_transcription(path))}
 
-    edition_overrides = load_edition_overrides(archive)
+    edition_overrides, image_overrides = load_edition_overrides(archive)
     changes = {}
     editions = 0
     for prefix in ("KDS", "KCS"):
@@ -309,7 +363,7 @@ def render_archive(archive, books=()):
             book = index.parent.name
             if not BOOK_CODE.fullmatch(book) or (books and book not in books):
                 continue
-            book_changes, count = render_book(index, records, edition_overrides)
+            book_changes, count = render_book(index, records, edition_overrides, image_overrides)
             changes.update(book_changes)
             editions += count
     return {"rendered_editions": editions, "rendered_files": publish_files(changes)}

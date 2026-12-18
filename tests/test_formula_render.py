@@ -8,7 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from archive_core import atomic_write, json_text, sha
 from formula_ocr import discover
-from formula_render import formula_path, image_markdown_path, load_transcription, render_archive, render_markdown
+from formula_render import (
+    formula_path, image_markdown_path, load_transcription, render_archive, render_image_groups, render_markdown,
+)
 from media_archive import latest_document
 
 
@@ -177,6 +179,25 @@ class FormulaRenderingTests(unittest.TestCase):
             self.assertEqual(revision.read_text(), "<table><tr><td>b</td></tr></table>")
             self.assertEqual(image_markdown_path(revision).read_text(), source)
             self.assertEqual(render_archive(archive)["rendered_editions"], 0)
+
+    def test_image_group_replaces_complete_runs_and_keeps_table_boundaries(self):
+        image = self.image(self.equation)
+        original = f"<table><tr><td> {image} {image} </td><td> {image} </td></tr></table>"
+        replacements = {(self.equation, self.equation): ("<img alt=\"two arrows\">", "")}
+        updated = render_image_groups(original, replacements, f"KDS314020/{self.key}")
+        self.assertEqual(updated, f'<table><tr><td> <img alt="two arrows"> </td><td> {image} </td></tr></table>')
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            render_image_groups(original + "\n\n" + original, replacements, f"KDS314020/{self.key}")
+
+    def test_note_after_image_group_requires_standalone_markup(self):
+        image = self.image(self.equation)
+        replacements = {(self.equation,): (image, "원본 표기 20° ≥ θ")}
+        edition = f"KDS314020/{self.key}"
+        original = f"{image}\n\n그림 1.1-1"
+        self.assertEqual(render_image_groups(original, replacements, edition),
+                         f"{image}\n\n원본 표기 20° ≥ θ\n\n그림 1.1-1")
+        with self.assertRaisesRegex(ValueError, "standalone"):
+            render_image_groups(f"<td>{image}</td>", replacements, edition)
 
 
 if __name__ == "__main__":
